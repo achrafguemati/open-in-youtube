@@ -21,7 +21,7 @@
 
     const MAX_TRACKS = 8;
     const REQUEST_TIMEOUT_MS = 4000;
-    const CACHE_PREFIX = "open-in-youtube:v2:";
+    const CACHE_PREFIX = "open-in-youtube:v3:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
     const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -36,6 +36,10 @@
     let preferredProviderIdx = 0;
     const memoryCache = new Map();
     const inFlight = new Map();
+
+    // Multilingual markers for official music videos and official audio releases.
+    const OFFICIAL_MV_RE = /\b(?:official\s+(?:music\s+)?video|music\s+video|official\s+mv|m\/v|clip\s+officiel|vid[eé]o\s+officielle|v[ií]deo\s+oficial|videoclip\s+oficial|clipe\s+oficial|offizielles\s+(?:musik)?video|video\s+ufficiale|resmi\s+klip|oficjalny\s+teledysk)\b/i;
+    const OFFICIAL_AUDIO_RE = /\b(?:official\s+(?:audio|visuali[sz]er)|audio\s+officiel|audio\s+oficial)\b/i;
 
     // Noise commonly appended to Spotify titles that hurts YouTube search matching.
     const NOISE = [
@@ -63,6 +67,10 @@
             .replace(/[^a-z0-9\s]/g, " ")
             .replace(/\s+/g, " ")
             .trim();
+    }
+
+    function compactText(value) {
+        return normalizeText(value).replace(/\s+/g, "");
     }
 
     function tokenize(value) {
@@ -228,17 +236,23 @@
         }
     }
 
-    function scoreCandidate(candidate, track, rankIdx) {
-        if (candidate.isShort) return -1000;
+    function isDisqualified(candidate, track) {
+        if (candidate.isShort) return true;
         if (candidate.duration > 0 && candidate.duration < 35 && (!track.durationSec || track.durationSec > 50)) {
-            return -1000;
+            return true;
         }
         if (candidate.duration > 1800 && (!track.durationSec || track.durationSec < 600)) {
-            return -1000;
+            return true;
         }
+        return false;
+    }
+
+    function scoreCandidate(candidate, track, rankIdx, maxBatchViews) {
+        if (isDisqualified(candidate, track)) return -1000;
 
         const candTitleNorm = normalizeText(candidate.title);
         const candUploaderNorm = normalizeText(candidate.uploader);
+        const candUploaderCompact = compactText(candidate.uploader);
         const trackTitleClean = cleanTitle(track.name);
         const trackTitleNorm = normalizeText(trackTitleClean);
         const rawTitleLower = String(track.name || "").toLowerCase();
@@ -263,39 +277,68 @@
             }
         }
 
-        // 2. Artist match in title or channel name
-        const primaryArtistNorm = normalizeText((track.artists && track.artists[0]) || "");
+        // 2. Artist presence in title vs. channel authority (scored separately)
+        const primaryArtist = (track.artists && track.artists[0]) || "";
+        const primaryArtistNorm = normalizeText(primaryArtist);
+        const primaryArtistCompact = compactText(primaryArtist);
+        let uploaderMatchesArtist = false;
+
         if (primaryArtistNorm) {
-            if (candTitleNorm.includes(primaryArtistNorm) || candUploaderNorm.includes(primaryArtistNorm)) {
-                score += 22;
+            if (candTitleNorm.includes(primaryArtistNorm)) {
+                score += 20;
             } else {
                 const artistTokens = tokenize(primaryArtistNorm);
-                if (artistTokens.some(function (t) { return candTitleNorm.includes(t) || candUploaderNorm.includes(t); })) {
-                    score += 10;
-                } else {
-                    score -= 12;
+                if (artistTokens.some(function (t) { return candTitleNorm.includes(t); })) {
+                    score += 8;
                 }
+            }
+
+            uploaderMatchesArtist = Boolean(
+                candUploaderNorm.includes(primaryArtistNorm) ||
+                (primaryArtistCompact.length >= 4 && candUploaderCompact.includes(primaryArtistCompact)) ||
+                (candUploaderCompact.length >= 4 && primaryArtistCompact.includes(candUploaderCompact))
+            );
+        }
+
+        const isVevo = /vevo$/i.test(uploaderLower);
+        const isTopic = /\s-\s*topic$/i.test(uploaderLower);
+
+        if (uploaderMatchesArtist && candidate.verified) score += 26;
+        else if (uploaderMatchesArtist) score += 18;
+        else if (candidate.verified) score += 10;
+
+        if (isVevo) score += 12;
+        if (isTopic) score -= 10;
+
+        // 3. Official music video vs. unverified reupload bait
+        const hasOfficialMv = OFFICIAL_MV_RE.test(titleLower);
+        const hasOfficialAudio = OFFICIAL_AUDIO_RE.test(titleLower);
+
+        if (hasOfficialMv) {
+            if (candidate.verified || uploaderMatchesArtist || isVevo) {
+                score += 40;
+            } else {
+                // Unverified third-party channel claiming "Official video" (reupload bait)
+                score += 10;
+            }
+        } else if (hasOfficialAudio) {
+            score += 12;
+        } else if (/\b(?:official|officiel|oficial)\b/i.test(titleLower)) {
+            score += (candidate.verified || uploaderMatchesArtist) ? 20 : 8;
+        }
+
+        // 4. Absolute + relative view dominance across the search result set
+        if (candidate.views > 0) {
+            score += Math.min(12, Math.log10(Math.max(10, candidate.views)) * 1.4);
+            if (maxBatchViews >= 50000) {
+                const viewRatio = candidate.views / maxBatchViews;
+                if (viewRatio >= 0.25) score += 10;
+                else if (viewRatio >= 0.03) score += 4;
+                else if (viewRatio < 0.005) score -= 14;
             }
         }
 
-        // 3. Strongly prefer official music videos over lyrics/audio/fan uploads
-        if (/\b(?:official\s+(?:music\s+)?video|music\s+video|official\s+mv|m\/v)\b/i.test(titleLower)) {
-            score += 38;
-        } else if (/\bofficial\s+(?:audio|visuali[sz]er)\b/i.test(titleLower)) {
-            score += 12;
-        } else if (/\bofficial\b/i.test(titleLower)) {
-            score += 18;
-        }
-
-        if (candidate.verified) score += 16;
-        if (/vevo$/i.test(uploaderLower)) score += 14;
-        if (/\s-\s*topic$/i.test(uploaderLower)) score -= 10;
-
-        if (candidate.views > 0) {
-            score += Math.min(12, Math.log10(Math.max(10, candidate.views)) * 1.4);
-        }
-
-        // 4. Penalize non-music-video clutter unless the Spotify track itself has those words
+        // 5. Penalize non-music-video clutter unless the Spotify track itself has those words
         if (!/\b(?:cover|karaoke|instrumental|8d|slowed|reverb|nightcore|sped\s*up|bass\s*boosted|remix)\b/i.test(rawTitleLower)) {
             if (/\b(?:cover|karaoke|instrumental|reaction|reacts|tutorial|lesson|piano|guitar|8d|slowed|reverb|nightcore|sped\s*up|bass\s*boosted|parody|teaser|trailer|bootleg)\b/i.test(titleLower)) {
                 score -= 36;
@@ -311,7 +354,7 @@
             score -= 20;
         }
 
-        // 5. Duration closeness (allows music video intro/outro skits within ~45s)
+        // 6. Duration closeness (allows music video intro/outro skits within ~45s)
         if (track.durationSec > 0 && candidate.duration > 0) {
             const diff = Math.abs(candidate.duration - track.durationSec);
             if (diff <= 15) score += 16;
@@ -324,10 +367,17 @@
     }
 
     function pickBestVideo(candidates, track) {
+        let maxBatchViews = 0;
+        for (const c of candidates) {
+            if (!isDisqualified(c, track) && c.views > maxBatchViews) {
+                maxBatchViews = c.views;
+            }
+        }
+
         let best = null;
         let bestScore = -Infinity;
         for (let i = 0; i < candidates.length; i++) {
-            const s = scoreCandidate(candidates[i], track, i);
+            const s = scoreCandidate(candidates[i], track, i, maxBatchViews);
             if (s > bestScore) {
                 bestScore = s;
                 best = candidates[i];
@@ -384,7 +434,6 @@
                     if (id) setCachedUrl(id, watchUrl);
                     return watchUrl;
                 }
-                // Got valid results from a healthy provider, no confident direct match — fall back to search.
                 return youtubeSearchUrl(query);
             }
             return youtubeSearchUrl(query);
