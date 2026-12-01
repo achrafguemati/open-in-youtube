@@ -5,6 +5,11 @@
 (function OpenInYouTube() {
     "use strict";
 
+    const GUARD_KEY = "__openInYouTubeRegistered";
+    if (window[GUARD_KEY]) {
+        return;
+    }
+
     if (!Spicetify || !Spicetify.ContextMenu) {
         setTimeout(OpenInYouTube, 200);
         return;
@@ -183,6 +188,7 @@
             ICON
         ).register();
 
+        window[GUARD_KEY] = true;
         console.log("[open-in-youtube] loaded");
     } catch (error) {
         console.error("[open-in-youtube] failed to register", error);
