@@ -1,6 +1,6 @@
 // Open in YouTube — Spicetify extension
-// Adds "Open in YouTube" to the track context menu and opens the best-matching
-// YouTube music video directly (no Google API key or quota required).
+// Adds "Open in YouTube" and "Copy YouTube Link" to the track context menu,
+// matching the official music video directly without any Google API key or quota.
 
 (function OpenInYouTube() {
     "use strict";
@@ -446,7 +446,7 @@
         return task;
     }
 
-    async function openInYouTube(uris) {
+    async function resolveSelectedUrls(uris) {
         const selected = uris.slice(0, MAX_TRACKS);
         const urls = await Promise.all(selected.map(async function (uri) {
             try {
@@ -462,8 +462,49 @@
         const validUrls = urls.filter(Boolean);
         if (validUrls.length === 0) {
             Spicetify.showNotification("Could not read the selected track", true);
-            return;
+            return null;
         }
+        return validUrls;
+    }
+
+    async function copyText(text) {
+        try {
+            if (Spicetify.Platform && Spicetify.Platform.ClipboardAPI && typeof Spicetify.Platform.ClipboardAPI.copy === "function") {
+                await Spicetify.Platform.ClipboardAPI.copy(text);
+                return true;
+            }
+        } catch (error) {
+            // Fall through to navigator.clipboard / textarea fallback.
+        }
+
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch (error) {
+            // Fall through to textarea fallback (handles async focus loss).
+        }
+
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        try {
+            area.select();
+            return document.execCommand("copy");
+        } catch (error) {
+            return false;
+        } finally {
+            document.body.removeChild(area);
+        }
+    }
+
+    async function openInYouTube(uris) {
+        const validUrls = await resolveSelectedUrls(uris);
+        if (!validUrls) return;
 
         for (const url of validUrls) {
             window.open(url);
@@ -474,14 +515,38 @@
         }
     }
 
+    async function copyYouTubeLink(uris) {
+        const validUrls = await resolveSelectedUrls(uris);
+        if (!validUrls) return;
+
+        const copied = await copyText(validUrls.join("\n"));
+        if (!copied) {
+            Spicetify.showNotification("Failed to copy YouTube link", true);
+            return;
+        }
+
+        if (validUrls.length === 1) {
+            Spicetify.showNotification("YouTube link copied");
+        } else if (uris.length > MAX_TRACKS) {
+            Spicetify.showNotification("Copied " + validUrls.length + " of " + uris.length + " YouTube links");
+        } else {
+            Spicetify.showNotification("Copied " + validUrls.length + " YouTube links");
+        }
+    }
+
     const onlyTracks = function (uris) {
         return uris.length > 0 && uris.every(function (uri) { return TRACK_URI.test(uri); });
     };
 
-    const ICON =
+    const YT_ICON =
         '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">' +
         '<path d="M21.6 7.2a2.8 2.8 0 0 0-2-2C17.9 4.8 12 4.8 12 4.8s-5.9 0-7.6.4a2.8 2.8 0 0 0-2 2A29 29 0 0 0 2 12a29 29 0 0 0 .4 4.8 ' +
         'a2.8 2.8 0 0 0 2 2c1.7.4 7.6.4 7.6.4s5.9 0 7.6-.4a2.8 2.8 0 0 0 2-2A29 29 0 0 0 22 12a29 29 0 0 0-.4-4.8zM10 15.5v-7l6 3.5-6 3.5z"/>' +
+        "</svg>";
+
+    const COPY_ICON =
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">' +
+        '<path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/>' +
         "</svg>";
 
     try {
@@ -489,7 +554,14 @@
             "Open in YouTube",
             openInYouTube,
             onlyTracks,
-            ICON
+            YT_ICON
+        ).register();
+
+        new Spicetify.ContextMenu.Item(
+            "Copy YouTube Link",
+            copyYouTubeLink,
+            onlyTracks,
+            COPY_ICON
         ).register();
 
         window[GUARD_KEY] = true;

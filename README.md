@@ -1,6 +1,6 @@
 # Open in YouTube
 
-A Spicetify extension that adds **Open in YouTube** to the track right-click menu and opens the best-matching official music video directly on YouTube.
+A Spicetify extension that adds **Open in YouTube** and **Copy YouTube Link** to the track right-click menu, matching the official music video directly on YouTube.
 
 No API key. No quota. No account.
 
@@ -10,12 +10,15 @@ No API key. No quota. No account.
 
 ## What it does
 
-Right-click a track (or select several) and pick **Open in YouTube**:
+Right-click a track (or select several) and pick:
 
-- Resolves the best-matching YouTube video (`youtube.com/watch?v=...`) automatically.
-- Prefers official music videos and verified artist/VEVO channels, checks track duration similarity, and avoids Shorts, 1-hour loops, reactions, karaoke, and covers.
-- Caches matches for the current session so repeat clicks open immediately.
-- Falls back cleanly to a YouTube search page (`youtube.com/results?search_query=...`) if no direct match is available.
+- **Open in YouTube** — opens the matched YouTube video (`youtube.com/watch?v=...`) directly in your browser.
+- **Copy YouTube Link** — copies the matched YouTube URL (or newline-separated URLs for multi-selection) to your clipboard.
+
+Both actions share the same matching engine:
+- Prefers official music videos (including multilingual tags like `Clip Officiel`, `Video Oficial`, `Offizielles Video`, `Video Ufficiale`) and artist/VEVO channels, checks track duration similarity, and avoids Shorts, 1-hour loops, reactions, karaoke, and covers.
+- Caches matches for the current session so repeat clicks or copying after opening happen instantly.
+- Falls back cleanly to a YouTube search URL (`youtube.com/results?search_query=...`) if no direct match is available.
 - Works on the playing track, on rows in a playlist or album, and on a multi-selection (up to 8 tracks, resolved in parallel).
 
 ## Why without a Google API key

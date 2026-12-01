@@ -1,10 +1,10 @@
 {
   "name": "Open in YouTube",
-  "description": "Right-click a track to open its matched music video directly on YouTube. No API key, no quota.",
+  "description": "Right-click a track to open or copy its matched music video directly on YouTube. No API key, no quota.",
   "preview": "preview.png",
   "main": "open-in-youtube.js",
   "readme": "README.md",
-  "branch": "v2.1.0",
+  "branch": "v2.2.0",
   "authors": [
     {
       "name": "achrafguemati",
