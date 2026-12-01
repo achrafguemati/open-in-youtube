@@ -1,6 +1,6 @@
 // Open in YouTube — Spicetify extension
-// Adds "Open in YouTube" and "Open in YouTube Music" to the track context menu.
-// No API key, no quota, no account. One GraphQL read per click.
+// Adds "Open in YouTube" to the track context menu and opens the best-matching
+// YouTube music video directly (no Google API key or quota required).
 
 (function OpenInYouTube() {
     "use strict";
@@ -20,18 +20,32 @@
     }
 
     const MAX_TRACKS = 8;
+    const REQUEST_TIMEOUT_MS = 4000;
+    const CACHE_PREFIX = "open-in-youtube:v2:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
+    const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
-    // Noise commonly appended to track titles that ruins a YouTube search.
+    // Public CORS-enabled search backends (tried in sticky fastest-first order).
+    const PROVIDERS = [
+        { name: "piped-private-coffee", type: "piped", base: "https://api.piped.private.coffee" },
+        { name: "piped-ducks-party", type: "piped", base: "https://pipedapi.ducks.party" },
+        { name: "invidious-chocolatemoo", type: "invidious", base: "https://yt.chocolatemoo53.com" },
+    ];
+
+    let preferredProviderIdx = 0;
+    const memoryCache = new Map();
+    const inFlight = new Map();
+
+    // Noise commonly appended to Spotify titles that hurts YouTube search matching.
     const NOISE = [
         /\s*\((?:official\s+)?(?:music\s+)?video\)/gi,
         /\s*\[(?:official|audio|lyrics?|visuali[sz]er|hd|hq|4k)[^\]]*\]/gi,
         /\s*[\(\[](?:feat|ft|featuring)\.?\s[^)\]]*[)\]]/gi,
         /\s*[\(\[](?:prod\.?|produced by)\s[^)\]]*[)\]]/gi,
         /\s*[\(\[](?:from|from the)\s+["'][^"']*["'][)\]]/gi,
-        /\s*[\(\[](?:remaster(?:ed)?(?:\s+\d{4})?|live|radio edit|single version|album version|bonus track|mono|stereo)\)\]?/gi,
-        /\s*-\s*(?:remaster(?:ed)?(?:\s+\d{4})?|live|radio edit|single version|album version|bonus track)\s*$/gi,
+        /\s*[\(\[](?:remaster(?:ed)?(?:\s+\d{4})?|radio edit|single version|album version|bonus track|mono|stereo)\)\]?/gi,
+        /\s*-\s*(?:remaster(?:ed)?(?:\s+\d{4})?|radio edit|single version|album version|bonus track)\s*$/gi,
         /\s*[-–]\s*(?:feat|ft|featuring)\.?\s.*$/gi,
     ];
 
@@ -39,6 +53,20 @@
         let out = String(title || "");
         for (const pattern of NOISE) out = out.replace(pattern, " ");
         return out.replace(/\s{2,}/g, " ").trim();
+    }
+
+    function normalizeText(value) {
+        return String(value || "")
+            .toLowerCase()
+            .normalize("NFKD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9\s]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+    }
+
+    function tokenize(value) {
+        return normalizeText(value).split(" ").filter(function (w) { return w.length >= 2; });
     }
 
     function trackId(uri) {
@@ -52,7 +80,6 @@
 
     function readArtists(track) {
         const names = [];
-
         const groups = [
             track.firstArtist && track.firstArtist.items,
             track.otherArtists && track.otherArtists.items,
@@ -78,13 +105,18 @@
     async function readTrack(uri) {
         if (!trackId(uri)) return null;
 
-        // Fast path: the track is already playing, so no request is needed.
+        // Fast path: the track is currently playing, so no GraphQL request is needed.
         const current = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
         if (current && current.uri === uri && current.name) {
             const artists = (current.artists || [])
                 .map(function (artist) { return artist && artist.name; })
                 .filter(Boolean);
-            return { name: current.name, artists: artists };
+            const durMs = (current.duration && current.duration.milliseconds) || current.duration_ms || 0;
+            return {
+                name: current.name,
+                artists: artists,
+                durationSec: durMs > 0 ? Math.round(durMs / 1000) : 0,
+            };
         }
 
         const definitions = (Spicetify.GraphQL && Spicetify.GraphQL.Definitions) || {};
@@ -98,7 +130,12 @@
                 if (!data) continue;
                 const track = data.trackUnion || data.track || data.trackV2 || data.track_v2;
                 if (!track || !track.name) continue;
-                return { name: track.name, artists: readArtists(track) };
+                const durMs = (track.duration && track.duration.totalMilliseconds) || 0;
+                return {
+                    name: track.name,
+                    artists: readArtists(track),
+                    durationSec: durMs > 0 ? Math.round(durMs / 1000) : 0,
+                };
             } catch (error) {
                 // Definition exists but does not accept this shape — try the next one.
             }
@@ -110,7 +147,9 @@
             if (nameDef) {
                 const response = await Spicetify.Platform.GraphQLLoader(nameDef, { uri: uri });
                 const track = response && response.data && response.data.trackUnion;
-                if (track && track.name) return { name: track.name, artists: [] };
+                if (track && track.name) {
+                    return { name: track.name, artists: [], durationSec: 0 };
+                }
             }
         } catch (error) {
             // Ignore and fail below.
@@ -125,37 +164,260 @@
         return [artists, title].filter(Boolean).join(" ").trim();
     }
 
-    const youtubeSearch = function (query) {
+    function youtubeSearchUrl(query) {
         return "https://www.youtube.com/results?search_query=" + encodeURIComponent(query);
-    };
+    }
 
-    const youtubeMusicSearch = function (query) {
-        return "https://music.youtube.com/search?q=" + encodeURIComponent(query);
-    };
+    function youtubeWatchUrl(videoId) {
+        return "https://www.youtube.com/watch?v=" + encodeURIComponent(videoId);
+    }
 
-    async function openIn(uris, buildUrl) {
-        const selected = uris.slice(0, MAX_TRACKS);
-        const queries = [];
+    function extractVideoId(rawUrl, rawId) {
+        if (rawId && VIDEO_ID_RE.test(rawId)) return rawId;
+        if (typeof rawUrl === "string") {
+            const match = /[?&]v=([A-Za-z0-9_-]{11})/.exec(rawUrl);
+            if (match) return match[1];
+        }
+        return null;
+    }
 
-        for (const uri of selected) {
-            let track = null;
-            try {
-                track = await readTrack(uri);
-            } catch (error) {
-                console.error("[open-in-youtube] read failed for " + uri, error);
-            }
-            if (!track) continue;
-            const query = buildQuery(track);
-            if (query) queries.push(query);
+    function normalizeCandidates(providerType, payload) {
+        const rawList = providerType === "invidious"
+            ? (Array.isArray(payload) ? payload : [])
+            : (payload && Array.isArray(payload.items) ? payload.items : []);
+
+        const out = [];
+        for (const item of rawList) {
+            if (!item) continue;
+            if (providerType === "piped" && item.type && item.type !== "stream") continue;
+            if (providerType === "invidious" && item.type && item.type !== "video") continue;
+
+            const videoId = extractVideoId(item.url, item.videoId);
+            if (!videoId) continue;
+
+            out.push({
+                videoId: videoId,
+                title: String(item.title || ""),
+                uploader: String(item.uploaderName || item.author || ""),
+                verified: Boolean(item.uploaderVerified || item.authorVerified),
+                duration: Number(item.duration || item.lengthSeconds || 0),
+                views: Number(item.views || item.viewCount || 0),
+                isShort: Boolean(item.isShort),
+            });
+        }
+        return out;
+    }
+
+    async function fetchFromProvider(provider, query) {
+        const url = provider.type === "invidious"
+            ? provider.base + "/api/v1/search?q=" + encodeURIComponent(query) + "&type=video"
+            : provider.base + "/search?q=" + encodeURIComponent(query) + "&filter=videos";
+
+        const controller = new AbortController();
+        const timer = setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS);
+        try {
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) return null;
+            const json = await response.json();
+            const candidates = normalizeCandidates(provider.type, json);
+            return candidates.length > 0 ? candidates : null;
+        } catch (error) {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    function scoreCandidate(candidate, track, rankIdx) {
+        if (candidate.isShort) return -1000;
+        if (candidate.duration > 0 && candidate.duration < 35 && (!track.durationSec || track.durationSec > 50)) {
+            return -1000;
+        }
+        if (candidate.duration > 1800 && (!track.durationSec || track.durationSec < 600)) {
+            return -1000;
         }
 
-        if (queries.length === 0) {
+        const candTitleNorm = normalizeText(candidate.title);
+        const candUploaderNorm = normalizeText(candidate.uploader);
+        const trackTitleClean = cleanTitle(track.name);
+        const trackTitleNorm = normalizeText(trackTitleClean);
+        const rawTitleLower = String(track.name || "").toLowerCase();
+        const titleLower = candidate.title.toLowerCase();
+        const uploaderLower = candidate.uploader.toLowerCase();
+
+        let score = Math.max(0, 20 - rankIdx) * 1.4;
+
+        // 1. Track title similarity
+        if (trackTitleNorm && candTitleNorm.includes(trackTitleNorm)) {
+            score += 32;
+        } else {
+            const titleTokens = tokenize(trackTitleClean);
+            if (titleTokens.length > 0) {
+                let hits = 0;
+                for (const tok of titleTokens) {
+                    if (candTitleNorm.includes(tok)) hits++;
+                }
+                const ratio = hits / titleTokens.length;
+                if (hits === 0) score -= 50;
+                else score += Math.round(ratio * 26);
+            }
+        }
+
+        // 2. Artist match in title or channel name
+        const primaryArtistNorm = normalizeText((track.artists && track.artists[0]) || "");
+        if (primaryArtistNorm) {
+            if (candTitleNorm.includes(primaryArtistNorm) || candUploaderNorm.includes(primaryArtistNorm)) {
+                score += 22;
+            } else {
+                const artistTokens = tokenize(primaryArtistNorm);
+                if (artistTokens.some(function (t) { return candTitleNorm.includes(t) || candUploaderNorm.includes(t); })) {
+                    score += 10;
+                } else {
+                    score -= 12;
+                }
+            }
+        }
+
+        // 3. Strongly prefer official music videos over lyrics/audio/fan uploads
+        if (/\b(?:official\s+(?:music\s+)?video|music\s+video|official\s+mv|m\/v)\b/i.test(titleLower)) {
+            score += 38;
+        } else if (/\bofficial\s+(?:audio|visuali[sz]er)\b/i.test(titleLower)) {
+            score += 12;
+        } else if (/\bofficial\b/i.test(titleLower)) {
+            score += 18;
+        }
+
+        if (candidate.verified) score += 16;
+        if (/vevo$/i.test(uploaderLower)) score += 14;
+        if (/\s-\s*topic$/i.test(uploaderLower)) score -= 10;
+
+        if (candidate.views > 0) {
+            score += Math.min(12, Math.log10(Math.max(10, candidate.views)) * 1.4);
+        }
+
+        // 4. Penalize non-music-video clutter unless the Spotify track itself has those words
+        if (!/\b(?:cover|karaoke|instrumental|8d|slowed|reverb|nightcore|sped\s*up|bass\s*boosted|remix)\b/i.test(rawTitleLower)) {
+            if (/\b(?:cover|karaoke|instrumental|reaction|reacts|tutorial|lesson|piano|guitar|8d|slowed|reverb|nightcore|sped\s*up|bass\s*boosted|parody|teaser|trailer|bootleg)\b/i.test(titleLower)) {
+                score -= 36;
+            }
+        }
+        if (!/\blive\b/i.test(rawTitleLower) && /\b(?:live\s+at|live\s+in|live\s+performance|concert|festival)\b/i.test(titleLower)) {
+            score -= 22;
+        }
+        if (!/\blyric/i.test(rawTitleLower) && /\blyrics?\b/i.test(titleLower)) {
+            score -= 16;
+        }
+        if (!/\bremix\b/i.test(rawTitleLower) && /\bremix\b/i.test(titleLower)) {
+            score -= 20;
+        }
+
+        // 5. Duration closeness (allows music video intro/outro skits within ~45s)
+        if (track.durationSec > 0 && candidate.duration > 0) {
+            const diff = Math.abs(candidate.duration - track.durationSec);
+            if (diff <= 15) score += 16;
+            else if (diff <= 45) score += 9;
+            else if (diff <= 120) score += 2;
+            else if (diff > 180) score -= 22;
+        }
+
+        return score;
+    }
+
+    function pickBestVideo(candidates, track) {
+        let best = null;
+        let bestScore = -Infinity;
+        for (let i = 0; i < candidates.length; i++) {
+            const s = scoreCandidate(candidates[i], track, i);
+            if (s > bestScore) {
+                bestScore = s;
+                best = candidates[i];
+            }
+        }
+        return best && bestScore >= 10 ? best : null;
+    }
+
+    function getCachedUrl(id) {
+        if (memoryCache.has(id)) return memoryCache.get(id);
+        try {
+            const stored = window.sessionStorage.getItem(CACHE_PREFIX + id);
+            if (stored && stored.startsWith("https://www.youtube.com/watch?v=")) {
+                memoryCache.set(id, stored);
+                return stored;
+            }
+        } catch (error) {
+            // Ignore storage errors.
+        }
+        return null;
+    }
+
+    function setCachedUrl(id, url) {
+        memoryCache.set(id, url);
+        try {
+            window.sessionStorage.setItem(CACHE_PREFIX + id, url);
+        } catch (error) {
+            // Ignore quota errors.
+        }
+    }
+
+    async function resolveDirectUrl(uri, track) {
+        const id = trackId(uri);
+        const query = buildQuery(track);
+        if (!query) return null;
+
+        if (id) {
+            const cached = getCachedUrl(id);
+            if (cached) return cached;
+            if (inFlight.has(id)) return inFlight.get(id);
+        }
+
+        const task = (async function () {
+            const total = PROVIDERS.length;
+            for (let offset = 0; offset < total; offset++) {
+                const idx = (preferredProviderIdx + offset) % total;
+                const candidates = await fetchFromProvider(PROVIDERS[idx], query);
+                if (!candidates) continue;
+
+                preferredProviderIdx = idx;
+                const match = pickBestVideo(candidates, track);
+                if (match) {
+                    const watchUrl = youtubeWatchUrl(match.videoId);
+                    if (id) setCachedUrl(id, watchUrl);
+                    return watchUrl;
+                }
+                // Got valid results from a healthy provider, no confident direct match — fall back to search.
+                return youtubeSearchUrl(query);
+            }
+            return youtubeSearchUrl(query);
+        })();
+
+        if (id) {
+            inFlight.set(id, task);
+            task.finally(function () { inFlight.delete(id); });
+        }
+        return task;
+    }
+
+    async function openInYouTube(uris) {
+        const selected = uris.slice(0, MAX_TRACKS);
+        const urls = await Promise.all(selected.map(async function (uri) {
+            try {
+                const track = await readTrack(uri);
+                if (!track) return null;
+                return await resolveDirectUrl(uri, track);
+            } catch (error) {
+                console.error("[open-in-youtube] resolve failed for " + uri, error);
+                return null;
+            }
+        }));
+
+        const validUrls = urls.filter(Boolean);
+        if (validUrls.length === 0) {
             Spicetify.showNotification("Could not read the selected track", true);
             return;
         }
 
-        for (const query of queries) {
-            window.open(buildUrl(query));
+        for (const url of validUrls) {
+            window.open(url);
         }
 
         if (uris.length > MAX_TRACKS) {
@@ -176,14 +438,7 @@
     try {
         new Spicetify.ContextMenu.Item(
             "Open in YouTube",
-            function (uris) { openIn(uris, youtubeSearch); },
-            onlyTracks,
-            ICON
-        ).register();
-
-        new Spicetify.ContextMenu.Item(
-            "Open in YouTube Music",
-            function (uris) { openIn(uris, youtubeMusicSearch); },
+            openInYouTube,
             onlyTracks,
             ICON
         ).register();

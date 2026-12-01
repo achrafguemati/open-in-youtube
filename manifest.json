@@ -1,6 +1,6 @@
 {
   "name": "Open in YouTube",
-  "description": "Right-click a track to open it as a YouTube or YouTube Music search. No API key, no quota.",
+  "description": "Right-click a track to open its matched music video directly on YouTube. No API key, no quota.",
   "preview": "preview.png",
   "main": "open-in-youtube.js",
   "readme": "README.md",

@@ -1,6 +1,6 @@
 # Open in YouTube
 
-A Spicetify extension that adds **Open in YouTube** and **Open in YouTube Music** to the track right-click menu.
+A Spicetify extension that adds **Open in YouTube** to the track right-click menu and opens the best-matching official music video directly on YouTube.
 
 No API key. No quota. No account.
 
@@ -10,20 +10,19 @@ No API key. No quota. No account.
 
 ## What it does
 
-Right-click a track (or select several) and pick:
+Right-click a track (or select several) and pick **Open in YouTube**:
 
-| Menu entry | Opens |
-|---|---|
-| Open in YouTube | `youtube.com/results?search_query=<artist> <title>` |
-| Open in YouTube Music | `music.youtube.com/search?q=<artist> <title>` |
+- Resolves the best-matching YouTube video (`youtube.com/watch?v=...`) automatically.
+- Prefers official music videos and verified artist/VEVO channels, checks track duration similarity, and avoids Shorts, 1-hour loops, reactions, karaoke, and covers.
+- Caches matches for the current session so repeat clicks open immediately.
+- Falls back cleanly to a YouTube search page (`youtube.com/results?search_query=...`) if no direct match is available.
+- Works on the playing track, on rows in a playlist or album, and on a multi-selection (up to 8 tracks, resolved in parallel).
 
-Works on the playing track, on rows in a playlist or album, and on a multi-selection (up to 8 tracks, one tab each).
+## Why without a Google API key
 
-## Why a search instead of a video link
+Extensions that call the official YouTube Data API v3 require a Google Cloud project and API key, and each `search.list` call consumes 100 units out of the 10,000/day free quota (~100 clicks/day).
 
-Extensions that copy an exact video URL — like **Copy YouTube Link** — look up the video ID through the YouTube Data API. That means a Google Cloud project, an API key, and a quota: one `search.list` call costs 100 units, and the free tier is 10,000 units/day. That is roughly 100 right-clicks before the day's quota is gone and the extension shows *"API key missing"* or *"Quota exceeded"*.
-
-This extension never calls Google. It builds a plain search URL, so it cannot run out of quota and needs no setup. The trade-off is that you land on a search page with the right query instead of on a specific video.
+This extension uses Spotify's own track metadata together with a fallback pool of CORS-enabled Piped/Invidious search endpoints (falling back to a plain YouTube search URL if unreachable), so it needs zero setup and hits no Google API quota.
 
 ## How it reads track data
 
