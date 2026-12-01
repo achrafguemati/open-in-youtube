@@ -1,0 +1,14 @@
+{
+  "name": "Open in YouTube",
+  "description": "Right-click a track to open it as a YouTube or YouTube Music search. No API key, no quota.",
+  "preview": "preview.png",
+  "main": "open-in-youtube.js",
+  "readme": "README.md",
+  "authors": [
+    {
+      "name": "achrafguemati",
+      "url": "https://github.com/achrafguemati"
+    }
+  ],
+  "tags": ["youtube", "context-menu", "search", "no-api-key"]
+}
