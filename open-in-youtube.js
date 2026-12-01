@@ -21,7 +21,7 @@
 
     const MAX_TRACKS = 8;
     const REQUEST_TIMEOUT_MS = 4000;
-    const CACHE_PREFIX = "open-in-youtube:v3:";
+    const CACHE_PREFIX = "open-in-youtube:v4:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
     const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -166,10 +166,26 @@
         return null;
     }
 
-    function buildQuery(track) {
+    function buildQueries(track) {
         const title = cleanTitle(track.name);
-        const artists = (track.artists || []).join(", ");
-        return [artists, title].filter(Boolean).join(" ").trim();
+        if (!title) return [];
+        const artists = (track.artists || []).filter(Boolean);
+        const queries = [];
+        const pushUnique = function (q) {
+            const trimmed = q.replace(/\s{2,}/g, " ").trim();
+            if (trimmed && queries.indexOf(trimmed) === -1) queries.push(trimmed);
+        };
+
+        if (artists.length >= 2) {
+            pushUnique(artists.slice(0, 2).join(" ") + " " + title);
+        }
+        if (artists.length >= 1) {
+            pushUnique(artists[0] + " " + title);
+        }
+        if (queries.length === 0) {
+            pushUnique(title);
+        }
+        return queries;
     }
 
     function youtubeSearchUrl(query) {
@@ -225,12 +241,15 @@
         const timer = setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS);
         try {
             const response = await fetch(url, { signal: controller.signal });
-            if (!response.ok) return null;
+            if (response.status === 400) return { status: "empty", candidates: [] };
+            if (!response.ok) return { status: "error", candidates: [] };
             const json = await response.json();
             const candidates = normalizeCandidates(provider.type, json);
-            return candidates.length > 0 ? candidates : null;
+            return candidates.length > 0
+                ? { status: "ok", candidates: candidates }
+                : { status: "empty", candidates: [] };
         } catch (error) {
-            return null;
+            return { status: "error", candidates: [] };
         } finally {
             clearTimeout(timer);
         }
@@ -411,8 +430,9 @@
 
     async function resolveDirectUrl(uri, track) {
         const id = trackId(uri);
-        const query = buildQuery(track);
-        if (!query) return null;
+        const queries = buildQueries(track);
+        if (queries.length === 0) return null;
+        const primaryQuery = queries[0];
 
         if (id) {
             const cached = getCachedUrl(id);
@@ -424,19 +444,36 @@
             const total = PROVIDERS.length;
             for (let offset = 0; offset < total; offset++) {
                 const idx = (preferredProviderIdx + offset) % total;
-                const candidates = await fetchFromProvider(PROVIDERS[idx], query);
-                if (!candidates) continue;
+                const provider = PROVIDERS[idx];
+                let providerFailed = false;
 
-                preferredProviderIdx = idx;
-                const match = pickBestVideo(candidates, track);
-                if (match) {
-                    const watchUrl = youtubeWatchUrl(match.videoId);
-                    if (id) setCachedUrl(id, watchUrl);
-                    return watchUrl;
+                for (const query of queries) {
+                    const result = await fetchFromProvider(provider, query);
+                    if (result.status === "error") {
+                        providerFailed = true;
+                        break;
+                    }
+                    if (result.status === "empty") {
+                        continue;
+                    }
+
+                    preferredProviderIdx = idx;
+                    const match = pickBestVideo(result.candidates, track);
+                    if (match) {
+                        const watchUrl = youtubeWatchUrl(match.videoId);
+                        if (id) setCachedUrl(id, watchUrl);
+                        return watchUrl;
+                    }
+                    return youtubeSearchUrl(primaryQuery);
                 }
-                return youtubeSearchUrl(query);
+
+                if (!providerFailed) {
+                    // Provider responded cleanly with 0 results for every query variant.
+                    preferredProviderIdx = idx;
+                    return youtubeSearchUrl(primaryQuery);
+                }
             }
-            return youtubeSearchUrl(query);
+            return youtubeSearchUrl(primaryQuery);
         })();
 
         if (id) {
