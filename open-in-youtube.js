@@ -22,7 +22,7 @@
 
     const MAX_TRACKS = 8;
     const REQUEST_TIMEOUT_MS = 4000;
-    const CACHE_PREFIX = "open-in-youtube:v10:";
+    const CACHE_PREFIX = "open-in-youtube:v11:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
     const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -92,6 +92,17 @@
     function stemWord(word) {
         var s = String(word || "");
         if (s.length > 3 && s.startsWith("ال")) s = s.slice(2);
+        if (s.length > 4 && s.endsWith("ات")) s = s.slice(0, -2);
+        if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
+        return s;
+    }
+
+    // Title matching only folds the plural/singular difference. The definite
+    // article stays significant here, otherwise "محقق كونان" would start
+    // matching "المحقق كونان" and could promote a lyrics montage.
+    function pluralStem(word) {
+        var s = String(word || "");
+        if (s.length > 4 && s.endsWith("ات")) s = s.slice(0, -2);
         if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
         return s;
     }
@@ -125,6 +136,26 @@
 
     function compactText(value) {
         return normalizeText(value).replace(/\s+/g, "");
+    }
+
+    // YouTube often uploads a theme under its singular name while Spotify uses
+    // the plural: "حكايات فرحان" on Spotify, "حكاية فرحان" on YouTube.
+    function singularizeArabicTitle(title) {
+        return String(title || "").replace(/([\u0600-\u06FF]{3,})ات(?=\s|$)/g, "$1ة");
+    }
+
+    // The candidate title names the same work even when one side uses a plural
+    // or another Arabic inflection. Extra words are handled separately by the
+    // theme cleanliness check.
+    function titleMatchesTarget(title, target) {
+        const t = normalizeText(title);
+        const g = normalizeText(target);
+        if (!g) return false;
+        if (t === g || t.startsWith(g + " ") || t.endsWith(" " + g)) return true;
+        const targetWords = g.split(" ").filter(function (w) { return w.length >= 2; });
+        if (!targetWords.length) return false;
+        const stems = new Set(t.split(" ").filter(Boolean).map(pluralStem));
+        return targetWords.every(function (w) { return stems.has(pluralStem(w)); });
     }
 
     function tokenize(value) {
@@ -220,6 +251,17 @@
         return null;
     }
 
+    function bareTitleQueries(track) {
+        const title = cleanTitle(track.name);
+        if (!title) return [];
+        const out = [title];
+        const singular = singularizeArabicTitle(title);
+        if (singular !== title) {
+            out.push(singular);
+        }
+        return out;
+    }
+
     function buildQueries(track) {
         const title = cleanTitle(track.name);
         if (!title) return [];
@@ -238,7 +280,7 @@
         }
         // Always keep the bare title as a fallback: YouTube ranks the official
         // theme first for it, and artist words can hide the real video.
-        pushUnique(title);
+        for (const bare of bareTitleQueries(track)) pushUnique(bare);
         return queries;
     }
 
@@ -403,15 +445,129 @@
     ];
 
     function isWrongVersionTitle(title, targetTitle) {
-        const candidate = normalizeText(title);
+        const raw = String(title || "").toLowerCase();
         const target = normalizeText(targetTitle);
         for (const marker of WRONG_VERSION_MARKERS) {
             const norm = normalizeText(marker);
             if (!norm || target.includes(norm)) continue;
-            const re = new RegExp("(?:^|\\s)" + norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|$)");
-            if (re.test(candidate)) return true;
+            // Check the raw title: normalizeText drops whole bracketed groups
+            // such as "(Official Reaction)", which would hide the marker.
+            const re = new RegExp(
+                "(?:^|[^a-z0-9])" + norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:[^a-z0-9]|$)"
+            );
+            if (re.test(raw)) return true;
         }
         return false;
+    }
+
+    const THEME_CONTEXT_WORDS = new Set(
+        ["شاره", "بدايه", "مقدمه", "اغنيه", "opening", "intro", "theme", "soundtrack", "ost"]
+            .map(function (w) { return normalizeText(w); })
+    );
+
+    function hasThemeContext(title) {
+        const words = normalizeText(title).split(" ").filter(Boolean);
+        for (const word of words) {
+            if (THEME_CONTEXT_WORDS.has(word)) return true;
+            const stem = stemWord(word);
+            for (const marker of THEME_CONTEXT_WORDS) {
+                if (stemWord(marker) === stem) return true;
+            }
+        }
+        return false;
+    }
+
+    // Official/Topic/verified channels carry the real audio; fan reuploads
+    // often add an intro or replace the vocal. Tiebreak only, never a filter.
+    function isOfficialThemeChannel(candidate, track) {
+        const channel = normalizeText(candidate.channel || candidate.uploader || "");
+        if (!channel) return false;
+        if (/(?:^|\s)topic$/.test(channel)) return true;
+        if (candidate.verified) return true;
+        const compact = channel.replace(/\s+/g, "");
+        return (track.artists || []).map(normalizeText).some(function (artist) {
+            return artist && artist.replace(/\s+/g, "") === compact;
+        });
+    }
+
+    function durationNearTarget(candidate, track, slackSec) {
+        const target = Number(track.durationSec) || 0;
+        if (!(target > 0) || !(candidate.duration > 0)) return true;
+        return Math.abs(candidate.duration - target) <= Math.max(slackSec, target * 0.4);
+    }
+
+    // Artist-run channels and Topic channels are the authoritative upload for
+    // a normal song. Verified channels are a weaker signal; lyrics/fan
+    // reuploads have neither.
+    function isArtistChannel(candidate, track) {
+        const channel = normalizeText(candidate.channel || candidate.uploader || "");
+        if (!channel) return false;
+        const topic = /^(.*?)\s*-\s*topic$/.exec(channel);
+        const base = (topic ? topic[1] : channel).replace(/\s+/g, "");
+        if (!base) return false;
+        const artists = (track.artists || []).map(normalizeText).filter(Boolean);
+        if (artists.some(function (artist) { return artist.replace(/\s+/g, "") === base; })) return true;
+        return Boolean(candidate.verified) && artists.some(function (artist) {
+            return artist && channel.includes(artist);
+        });
+    }
+
+    function candidateAuthority(candidate, track) {
+        return isArtistChannel(candidate, track) ? 2 : 0;
+    }
+
+    // A non-live Spotify track should not resolve to a concert/theatre upload
+    // just because it has more views. Tracks that ask for a live version are
+    // handled by the caller and stay allowed.
+    function isLiveVersionTitle(title) {
+        const raw = String(title || "").toLowerCase();
+        if (/(?:^|[^a-z])(?:live|concert)(?:[^a-z]|$)/.test(raw)) return true;
+        return /(?:^|[\s\-\[\(])(?:حفلة|حفله|لايف|مسرح)(?:[\s\]\)\-]|$)/.test(raw);
+    }
+
+    function targetAsksForLive(name) {
+        const raw = String(name || "").toLowerCase();
+        return /(?:^|[^a-z])(?:live|concert)(?:[^a-z]|$)/.test(raw) ||
+            /حفلة|حفله|لايف|مسرح/.test(raw);
+    }
+
+    // Normal songs are chosen by popularity: people want the upload others
+    // actually listen to, not a barely-viewed clone. An artist/Topic channel
+    // only gets a small edge when two uploads are similarly popular.
+    function pickAuthoritativeSong(entries, track) {
+        let best = null;
+        let bestPopularity = -Infinity;
+        let bestAuthority = -1;
+        let bestScore = -Infinity;
+        let bestKey = null;
+        for (const entry of entries) {
+            const candidate = entry.candidate;
+            const authority = candidateAuthority(candidate, track);
+            const views = Math.max(0, Number(candidate.views) || 0);
+            const popularity =
+                (views > 0 ? Math.log10(views + 1) : 0) + authority * 0.03;
+            const score = Number.isFinite(Number(candidate.score))
+                ? Number(candidate.score)
+                : 0;
+            const better =
+                popularity > bestPopularity ||
+                (popularity === bestPopularity &&
+                    (authority > bestAuthority ||
+                        (authority === bestAuthority &&
+                            (score > bestScore ||
+                                (score === bestScore &&
+                                    (!bestKey ||
+                                        entry.key[0] < bestKey[0] ||
+                                        (entry.key[0] === bestKey[0] && entry.key[1] < bestKey[1])))))));
+            if (!best || better) {
+                best = candidate;
+                bestPopularity = popularity;
+                bestAuthority = authority;
+                bestScore = score;
+                bestKey = entry.key;
+            }
+        }
+        return best;
     }
 
     function pickFirstListSong(candidates, track, preferArtist) {
@@ -423,6 +579,8 @@
         let firstKey = null;
         let firstClean = null;
         let firstCleanKey = null;
+        const cleans = [];
+        const normals = [];
         for (let i = 0; i < candidates.length; i++) {
             const candidate = candidates[i];
             if (candidate._titleMatched === false) continue;
@@ -432,22 +590,23 @@
             const extras = preferArtist
                 ? []
                 : extraThemeTitleWords(candidate.title, targetTitle, track.artists, channelNorm);
-            const artistMatched = preferArtist && normArtists.some(function (artist) {
-                return titleNorm.includes(artist) ||
-                    channelNorm.includes(artist) ||
-                    compactText(titleNorm).includes(compactText(artist)) ||
-                    compactText(channelNorm).includes(compactText(artist));
-            });
+            // The artist must lead the title or the channel: "Amon - Let It
+            // Go" matches, but "Let It Go by Morissette Amon" is another artist.
+            const artistLeads = function (text) {
+                return normArtists.some(function (artist) {
+                    return text === artist || text.startsWith(artist + " ");
+                });
+            };
+            const artistMatched = preferArtist &&
+                (artistLeads(titleNorm) || artistLeads(channelNorm));
             // A normal song must name its artist and its title: that keeps a
             // same-titled song by someone else out of the pick.
             if (preferArtist) {
                 if (!artistMatched) continue;
-            } else if (
-                !isSongUpload(candidate) &&
-                titleNorm !== targetTitle &&
-                !titleNorm.startsWith(targetTitle + " ") &&
-                !titleNorm.endsWith(" " + targetTitle)
-            ) {
+            } else if (!isSongUpload(candidate) && !titleMatchesTarget(titleNorm, targetTitle)) {
+                continue;
+            }
+            if (preferArtist && !targetAsksForLive(track.name) && isLiveVersionTitle(candidate.title)) {
                 continue;
             }
             if (isClipUpload(candidate, targetTitle)) continue;
@@ -469,17 +628,48 @@
                 firstKey = key;
                 first = candidate;
             }
+            if (preferArtist) {
+                normals.push({ candidate: candidate, key: key });
+            }
             // A base theme may be uploaded with an instalment suffix, but a
             // title that names a different song/show must not be trusted just
             // because YouTube ranked it first.
-            if (!preferArtist && extras.length === 0 &&
-                (!firstCleanKey || key[0] < firstCleanKey[0] ||
-                    (key[0] === firstCleanKey[0] && key[1] < firstCleanKey[1]))) {
-                firstCleanKey = key;
-                firstClean = candidate;
+            if (!preferArtist && extras.length === 0) {
+                cleans.push({ candidate: candidate, key: key });
+                if (!firstCleanKey || key[0] < firstCleanKey[0] ||
+                    (key[0] === firstCleanKey[0] && key[1] < firstCleanKey[1])) {
+                    firstCleanKey = key;
+                    firstClean = candidate;
+                }
             }
         }
-        return firstClean || first;
+
+        let selected = firstClean || first;
+        if (preferArtist && normals.length) {
+            selected = pickAuthoritativeSong(normals, track) || selected;
+        }
+        if (!preferArtist && selected && cleans.length && !isOfficialThemeChannel(selected, track)) {
+            cleans.sort(function (a, b) { return a.key[0] - b.key[0] || a.key[1] - b.key[1]; });
+            // A title that says "شارة"/"opening" is the actual theme; a bare
+            // show name may be a clip. Stay inside the same top window.
+            const near = cleans.slice(0, 4);
+            const contextPick = near.find(function (entry) {
+                return hasThemeContext(entry.candidate.title) &&
+                    durationNearTarget(entry.candidate, track, 30);
+            });
+            if (contextPick) selected = contextPick.candidate;
+            // A clean official upload of exactly this song, near the Spotify
+            // length, beats a fan reupload even when it ranks a little lower.
+            if (!isOfficialThemeChannel(selected, track)) {
+                const official = cleans.find(function (entry) {
+                    return isOfficialThemeChannel(entry.candidate, track) &&
+                        normalizeText(entry.candidate.title) === targetTitle &&
+                        durationNearTarget(entry.candidate, track, 15);
+                });
+                if (official) selected = official.candidate;
+            }
+        }
+        return selected;
     }
 
     function isDisqualified(candidate, track) {
@@ -509,7 +699,11 @@
 
         // 1. Track title similarity (whole words, not substrings)
         let titleMatched = true;
-        if (trackTitleNorm && candTitleNorm.includes(trackTitleNorm)) {
+        const candStems = new Set(candTitleNorm.split(" ").filter(Boolean).map(stemWord));
+        const trackTitleCompact = compactText(trackTitleNorm);
+        if (trackTitleNorm && (candTitleNorm.includes(trackTitleNorm) ||
+            titleMatchesTarget(candTitleNorm, trackTitleNorm) ||
+            (trackTitleCompact.length >= 4 && compactText(candTitleNorm).includes(trackTitleCompact)))) {
             score += 32;
         } else {
             const titleTokens = tokenize(trackTitleClean);
@@ -519,7 +713,7 @@
                 let hits = 0;
                 for (const tok of tokens) {
                     const re = new RegExp("(?:^|\\s)" + tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|$)");
-                    if (re.test(candTitleNorm)) hits++;
+                    if (re.test(candTitleNorm) || candStems.has(stemWord(tok))) hits++;
                 }
                 const ratio = hits / tokens.length;
                 if (hits === 0) { score -= 200; titleMatched = false; }
@@ -683,6 +877,7 @@
         for (let i = 0; i < candidates.length; i++) {
             const rank = Number.isFinite(Number(candidates[i].rank)) ? Number(candidates[i].rank) : i;
             const s = scoreCandidate(candidates[i], track, rank, maxBatchViews);
+            candidates[i].score = s;
             if (s > bestScore) {
                 bestScore = s;
                 best = candidates[i];
@@ -750,9 +945,9 @@
 
         const task = (async function () {
             const byId = new Map();
-            const bareQuery = queries[queries.length - 1];
+            const bareQueries = new Set(bareTitleQueries(track));
             for (const query of queries) {
-                const isBare = query === bareQuery;
+                const isBare = bareQueries.has(query);
                 const candidates = await searchAllProviders(query);
                 for (const candidate of candidates) {
                     const prev = byId.get(candidate.videoId);
