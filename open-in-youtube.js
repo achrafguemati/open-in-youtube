@@ -21,7 +21,7 @@
 
     const MAX_TRACKS = 8;
     const REQUEST_TIMEOUT_MS = 4000;
-    const CACHE_PREFIX = "open-in-youtube:v4:";
+    const CACHE_PREFIX = "open-in-youtube:v5:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
     const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -33,7 +33,6 @@
         { name: "invidious-chocolatemoo", type: "invidious", base: "https://yt.chocolatemoo53.com" },
     ];
 
-    let preferredProviderIdx = 0;
     const memoryCache = new Map();
     const inFlight = new Map();
 
@@ -53,18 +52,72 @@
         /\s*[-–]\s*(?:feat|ft|featuring)\.?\s.*$/gi,
     ];
 
+    // Uploads that are not the song itself: scenes, sketches, montages, etc.
+    const CLIP_MARKERS = [
+        "ذكريات", "سكيتش", "كشف", "تحولات", "مشهد", "مشاهد", "مقطع", "مقاطع",
+        "لقطات", "حلقه", "حلقة", "حلقات", "الحلقه", "الحلقة", "برنامج", "لقاء",
+        "كواليس", "اعلان", "إعلان", "تيزر", "فاصل", "مواعيد", "تشاهدون", "تحدي",
+        "مقتطف", "ميدلي", "medley", "dance mix", "ريمكس", "remix", "challenge",
+        "compilation", "بدون موسيقي", "بدون موسيقى", "كاريوكي", "karaoke",
+        "مسرعه", "مسرعة", "بطيئه", "بطيئة",
+    ];
+
+    // Words that signal a real song/theme upload.
+    const SONG_MARKERS = [
+        "اغنيه", "اغنية", "أغنية", "شاره", "شارة", "مقدمه", "مقدمة", "opening",
+        "intro", "official audio", "official video", "official lyric", "lyrics",
+        "كلمات", "vevo", "topic", "song",
+    ];
+
+    // Different instalments of the same franchise are different songs.
+    const SEQUEL_MARKERS = [
+        "زد", "كاي", "z", "kai", "سوبر", "super", "gt", "شيبودن", "shippuden",
+        "الموسم", "موسم", "season", "بروثيرود", "brotherhood", "جديد", "جديده", "new",
+    ];
+
+    // Words that decorate a song title but do not change which song it is.
+    const DECORATION_WORDS = new Set([
+        "شاره", "بدايه", "نهايه", "اغنيه", "مع", "الكلمات", "كلمات", "بدون",
+        "موسيقي", "official", "audio", "video", "lyrics", "lyric", "clip",
+        "opening", "intro", "ending", "ost", "hd", "hq", "4k", "remaster",
+        "remastered", "version", "clean", "explicit", "سبيس", "تون", "سبيستون",
+        "spacetoon", "كرتون", "انمي", "anime", "tv", "full", "song", "track",
+        "topic", "vevo", "music", "قناه", "channel", "حفله", "live", "لايف",
+        "concert", "من", "في", "علي", "الي", "و", "the", "a", "of", "and",
+        "feat", "ft", "with", "اصلي", "اصليه", "رسمي", "رسميه", "كامل", "كامله",
+        "قديم", "قديمه", "جديد", "جديده", "new",
+    ].map(function (w) { return normalizeText(w); }));
+
+    function stemWord(word) {
+        var s = String(word || "");
+        if (s.length > 3 && s.startsWith("ال")) s = s.slice(2);
+        if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
+        return s;
+    }
+
     function cleanTitle(title) {
-        let out = String(title || "");
+        var out = String(title || "");
+        // Drop a leading "(Live)" marker so search uses the bare song name.
+        out = out.replace(/^\s*[\[\(]\s*(?:live|لايف|حفلة|حفله|حفل|concert)(?:\s+(?:version|edit|recording|session))?\s*[\]\)]\s*/i, "");
         for (const pattern of NOISE) out = out.replace(pattern, " ");
         return out.replace(/\s{2,}/g, " ").trim();
     }
 
     function normalizeText(value) {
         return String(value || "")
-            .toLowerCase()
             .normalize("NFKD")
             .replace(/[\u0300-\u036f]/g, "")
-            .replace(/[^a-z0-9\s]/g, " ")
+            .toLowerCase()
+            // Fold Arabic so hamza/alef/ya/ta-marbuta variants compare equal.
+            .replace(/[\u064B-\u065F\u0670]/g, "")
+            .replace(/\u0640/g, "")
+            .replace(/[أإآٱ]/g, "ا")
+            .replace(/ى/g, "ي")
+            .replace(/ة/g, "ه")
+            .replace(/ؤ/g, "و")
+            .replace(/ئ/g, "ي")
+            .replace(/ء/g, "")
+            .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\s]/g, " ")
             .replace(/\s+/g, " ")
             .trim();
     }
@@ -182,9 +235,9 @@
         if (artists.length >= 1) {
             pushUnique(artists[0] + " " + title);
         }
-        if (queries.length === 0) {
-            pushUnique(title);
-        }
+        // Always keep the bare title as a fallback: YouTube ranks the official
+        // theme first for it, and artist words can hide the real video.
+        pushUnique(title);
         return queries;
     }
 
@@ -227,6 +280,7 @@
                 duration: Number(item.duration || item.lengthSeconds || 0),
                 views: Number(item.views || item.viewCount || 0),
                 isShort: Boolean(item.isShort),
+                rank: out.length,
             });
         }
         return out;
@@ -280,18 +334,23 @@
 
         let score = Math.max(0, 20 - rankIdx) * 1.4;
 
-        // 1. Track title similarity
+        // 1. Track title similarity (whole words, not substrings)
+        let titleMatched = true;
         if (trackTitleNorm && candTitleNorm.includes(trackTitleNorm)) {
             score += 32;
         } else {
             const titleTokens = tokenize(trackTitleClean);
-            if (titleTokens.length > 0) {
+            const strongTokens = titleTokens.filter(function (t) { return t.length >= 3; });
+            const tokens = strongTokens.length ? strongTokens : titleTokens;
+            if (tokens.length > 0) {
                 let hits = 0;
-                for (const tok of titleTokens) {
-                    if (candTitleNorm.includes(tok)) hits++;
+                for (const tok of tokens) {
+                    const re = new RegExp("(?:^|\\s)" + tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:\\s|$)");
+                    if (re.test(candTitleNorm)) hits++;
                 }
-                const ratio = hits / titleTokens.length;
-                if (hits === 0) score -= 50;
+                const ratio = hits / tokens.length;
+                if (hits === 0) { score -= 200; titleMatched = false; }
+                else if (ratio < 0.6) { score -= 100; titleMatched = false; }
                 else score += Math.round(ratio * 26);
             }
         }
@@ -373,13 +432,63 @@
             score -= 20;
         }
 
-        // 6. Duration closeness (allows music video intro/outro skits within ~45s)
+        // 6. Reject scenes, montages, other instalments, and added song words.
+        for (const clip of CLIP_MARKERS) {
+            const marker = normalizeText(clip);
+            if (marker && !trackTitleNorm.includes(marker) &&
+                (candTitleNorm.includes(marker) || candUploaderNorm.includes(marker))) {
+                score -= 130;
+            }
+        }
+
+        const candWordList = candTitleNorm.split(" ").filter(Boolean);
+        const candWords = new Set(candWordList);
+        const targetWords = new Set(trackTitleNorm.split(" ").filter(Boolean));
+
+        for (const sequel of SEQUEL_MARKERS) {
+            if (candWords.has(sequel) && !targetWords.has(sequel)) score -= 70;
+        }
+        if (/الجز/.test(candTitleNorm) && !/الجز/.test(trackTitleNorm)) score -= 150;
+
+        for (const song of SONG_MARKERS) {
+            const marker = normalizeText(song);
+            if (marker && (candTitleNorm.includes(marker) || candUploaderNorm.includes(marker))) {
+                score += 25;
+                break;
+            }
+        }
+
+        if (titleMatched) {
+            const allowed = new Set();
+            const addAllowed = function (w) {
+                if (!w) return;
+                allowed.add(w);
+                allowed.add(stemWord(w));
+            };
+            for (const w of targetWords) addAllowed(w);
+            for (const a of (track.artists || [])) {
+                for (const w of normalizeText(a).split(" ")) addAllowed(w);
+            }
+            for (const w of candUploaderNorm.split(" ")) addAllowed(w);
+            const targetIsArabic = /[\u0600-\u06FF]/.test(trackTitleNorm);
+            const extras = candWordList.filter(function (w) {
+                if (w.length < 3) return false;
+                const isArabicWord = /[\u0600-\u06FF]/.test(w);
+                if (isArabicWord !== targetIsArabic) return false;
+                return !allowed.has(w) && !allowed.has(stemWord(w)) &&
+                    !DECORATION_WORDS.has(w) && !DECORATION_WORDS.has(stemWord(w));
+            });
+            if (extras.length) score -= Math.min(300, extras.length * 80);
+        }
+
+        // 7. Duration closeness (allows music video intro/outro skits within ~45s)
         if (track.durationSec > 0 && candidate.duration > 0) {
             const diff = Math.abs(candidate.duration - track.durationSec);
-            if (diff <= 15) score += 16;
-            else if (diff <= 45) score += 9;
-            else if (diff <= 120) score += 2;
-            else if (diff > 180) score -= 22;
+            if (diff <= 3) score += 60;
+            else if (diff <= 8) score += 45;
+            else if (diff <= 15) score += 25;
+            else if (diff <= 45) score += 8;
+            else if (diff > 120) score -= 60;
         }
 
         return score;
@@ -396,7 +505,8 @@
         let best = null;
         let bestScore = -Infinity;
         for (let i = 0; i < candidates.length; i++) {
-            const s = scoreCandidate(candidates[i], track, i, maxBatchViews);
+            const rank = Number.isFinite(Number(candidates[i].rank)) ? Number(candidates[i].rank) : i;
+            const s = scoreCandidate(candidates[i], track, rank, maxBatchViews);
             if (s > bestScore) {
                 bestScore = s;
                 best = candidates[i];
@@ -428,6 +538,23 @@
         }
     }
 
+    async function searchAllProviders(query) {
+        const results = await Promise.all(PROVIDERS.map(function (provider) {
+            return fetchFromProvider(provider, query);
+        }));
+        const merged = [];
+        const seen = new Set();
+        for (const result of results) {
+            if (!result || result.status !== "ok") continue;
+            for (const candidate of result.candidates) {
+                if (seen.has(candidate.videoId)) continue;
+                seen.add(candidate.videoId);
+                merged.push(candidate);
+            }
+        }
+        return merged;
+    }
+
     async function resolveDirectUrl(uri, track) {
         const id = trackId(uri);
         const queries = buildQueries(track);
@@ -441,38 +568,25 @@
         }
 
         const task = (async function () {
-            const total = PROVIDERS.length;
-            for (let offset = 0; offset < total; offset++) {
-                const idx = (preferredProviderIdx + offset) % total;
-                const provider = PROVIDERS[idx];
-                let providerFailed = false;
-
-                for (const query of queries) {
-                    const result = await fetchFromProvider(provider, query);
-                    if (result.status === "error") {
-                        providerFailed = true;
-                        break;
+            const byId = new Map();
+            for (const query of queries) {
+                const candidates = await searchAllProviders(query);
+                for (const candidate of candidates) {
+                    const prev = byId.get(candidate.videoId);
+                    if (!prev) byId.set(candidate.videoId, candidate);
+                    else if (Number.isFinite(candidate.rank) &&
+                        (!Number.isFinite(prev.rank) || candidate.rank < prev.rank)) {
+                        byId.set(candidate.videoId, Object.assign({}, prev, { rank: candidate.rank }));
                     }
-                    if (result.status === "empty") {
-                        continue;
-                    }
-
-                    preferredProviderIdx = idx;
-                    const match = pickBestVideo(result.candidates, track);
-                    if (match) {
-                        const watchUrl = youtubeWatchUrl(match.videoId);
-                        if (id) setCachedUrl(id, watchUrl);
-                        return watchUrl;
-                    }
-                    return youtubeSearchUrl(primaryQuery);
-                }
-
-                if (!providerFailed) {
-                    // Provider responded cleanly with 0 results for every query variant.
-                    preferredProviderIdx = idx;
-                    return youtubeSearchUrl(primaryQuery);
                 }
             }
+            const match = pickBestVideo(Array.from(byId.values()), track);
+            if (match) {
+                const watchUrl = youtubeWatchUrl(match.videoId);
+                if (id) setCachedUrl(id, watchUrl);
+                return watchUrl;
+            }
+            // No confident match: fall back to a YouTube search for the track.
             return youtubeSearchUrl(primaryQuery);
         })();
 
