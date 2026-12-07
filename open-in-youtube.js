@@ -1,6 +1,7 @@
 // Open in YouTube — Spicetify extension
-// Adds "Open in YouTube" and "Copy YouTube Link" to the track context menu,
-// matching the official music video directly without any Google API key or quota.
+// Adds "Open in YouTube", "Search in YouTube" and "Copy YouTube Link" to the
+// track context menu, matching the official music video directly without any
+// Google API key or quota.
 
 (function OpenInYouTube() {
     "use strict";
@@ -21,7 +22,7 @@
 
     const MAX_TRACKS = 8;
     const REQUEST_TIMEOUT_MS = 4000;
-    const CACHE_PREFIX = "open-in-youtube:v8:";
+    const CACHE_PREFIX = "open-in-youtube:v9:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
     const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -365,11 +366,23 @@
             const titleNorm = normalizeText(candidate.title);
             const channelNorm = normalizeText(candidate.channel || candidate.uploader || "");
             const artistMatched = preferArtist && normArtists.some(function (artist) {
-                return titleNorm.includes(artist) || channelNorm.includes(artist);
+                return titleNorm.includes(artist) ||
+                    channelNorm.includes(artist) ||
+                    compactText(titleNorm).includes(compactText(artist)) ||
+                    compactText(channelNorm).includes(compactText(artist));
             });
-            // A theme upload can be titled exactly like the show, and a normal
-            // track is often uploaded without a marker: both are still songs.
-            if (!isSongUpload(candidate) && titleNorm !== targetTitle && !artistMatched) continue;
+            // A normal song must name its artist and its title: that keeps a
+            // same-titled song by someone else out of the pick.
+            if (preferArtist) {
+                if (!artistMatched) continue;
+            } else if (
+                !isSongUpload(candidate) &&
+                titleNorm !== targetTitle &&
+                !titleNorm.startsWith(targetTitle + " ") &&
+                !titleNorm.endsWith(" " + targetTitle)
+            ) {
+                continue;
+            }
             if (isClipUpload(candidate, targetTitle)) continue;
             // A normal song is found through "artist + title", so that list is
             // authoritative. A Spacetoon theme is found through the bare show
@@ -574,6 +587,9 @@
             else if (diff > 120) score -= 60;
         }
 
+        // Remember whether the title actually names this song. The list picker
+        // uses it so a different song by the same artist cannot slip through.
+        candidate._titleMatched = titleMatched;
         return score;
     }
 
@@ -768,6 +784,35 @@
         }
     }
 
+    async function searchInYouTube(uris) {
+        const selected = uris.slice(0, MAX_TRACKS);
+        const urls = [];
+        for (const uri of selected) {
+            try {
+                const track = await readTrack(uri);
+                if (!track) continue;
+                const queries = buildQueries(track);
+                if (queries.length === 0) continue;
+                // Themes are searched by their bare name; normal songs by
+                // artist + title, so the results are the ones people expect.
+                const query = isThemeTrack(track) ? queries[queries.length - 1] : queries[0];
+                urls.push(youtubeSearchUrl(query));
+            } catch (error) {
+                console.error("[open-in-youtube] search failed for " + uri, error);
+            }
+        }
+        if (urls.length === 0) {
+            Spicetify.showNotification("Could not read the selected track", true);
+            return;
+        }
+        for (const url of urls) {
+            window.open(url);
+        }
+        if (uris.length > MAX_TRACKS) {
+            Spicetify.showNotification("Opened " + MAX_TRACKS + " of " + uris.length + " searches");
+        }
+    }
+
     async function copyYouTubeLink(uris) {
         const validUrls = await resolveSelectedUrls(uris);
         if (!validUrls) return;
@@ -802,12 +847,24 @@
         '<path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/>' +
         "</svg>";
 
+    const SEARCH_ICON =
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">' +
+        '<path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>' +
+        "</svg>";
+
     try {
         new Spicetify.ContextMenu.Item(
             "Open in YouTube",
             openInYouTube,
             onlyTracks,
             YT_ICON
+        ).register();
+
+        new Spicetify.ContextMenu.Item(
+            "Search in YouTube",
+            searchInYouTube,
+            onlyTracks,
+            SEARCH_ICON
         ).register();
 
         new Spicetify.ContextMenu.Item(
