@@ -21,7 +21,7 @@
 
     const MAX_TRACKS = 8;
     const REQUEST_TIMEOUT_MS = 4000;
-    const CACHE_PREFIX = "open-in-youtube:v5:";
+    const CACHE_PREFIX = "open-in-youtube:v6:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
     const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -309,6 +309,66 @@
         }
     }
 
+    // "الجزء"/"الموسم" variants are different songs, but when the Spotify track
+    // is the base theme and only part uploads exist, the most popular part is
+    // the real song people know. This keeps a no-confidence search from falling
+    // back to a plain YouTube search or a random instalment.
+    const PART_MARKER_RE = /الجز|الموسم|موسم|season|part/i;
+
+    function hasMarker(text, markers) {
+        for (const marker of markers) {
+            const norm = normalizeText(marker);
+            if (norm && text.includes(norm)) return true;
+        }
+        return false;
+    }
+
+    function isSongUpload(candidate) {
+        const title = normalizeText(candidate.title);
+        const channel = normalizeText(candidate.uploader);
+        return hasMarker(title, SONG_MARKERS) || hasMarker(channel, SONG_MARKERS);
+    }
+
+    function isClipUpload(candidate, targetTitle) {
+        const title = normalizeText(candidate.title);
+        const channel = normalizeText(candidate.uploader);
+        for (const marker of CLIP_MARKERS) {
+            const norm = normalizeText(marker);
+            if (norm && !targetTitle.includes(norm) &&
+                (title.includes(norm) || channel.includes(norm))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function pickPopularPartSong(candidates, track) {
+        const targetTitle = normalizeText(cleanTitle(track.name));
+        if (PART_MARKER_RE.test(targetTitle)) return null;
+
+        let best = null;
+        for (const candidate of candidates) {
+            if (candidate._titleMatched === false) continue;
+            if (!(candidate.duration >= 45 && candidate.duration <= 600)) continue;
+            if (!(Number(candidate.views) > 0)) continue;
+            if (!PART_MARKER_RE.test(normalizeText(candidate.title))) continue;
+            if (!isSongUpload(candidate)) continue;
+            if (isClipUpload(candidate, targetTitle)) continue;
+            if (!best || Number(candidate.views) > Number(best.views)) best = candidate;
+        }
+        return best;
+    }
+
+    // A part upload should replace the direct pick only when it is clearly the
+    // version people mean: far more viewed (3x and at least 1M more) than the
+    // direct match. This fixes a low-view re-upload losing to the famous part
+    // while keeping a strong direct match for other series.
+    function isPopularPartDominant(part, best) {
+        const partViews = Number(part.views) || 0;
+        const bestViews = Number(best.views) || 0;
+        return partViews > 0 && partViews >= Math.max(bestViews * 3, bestViews + 1000000);
+    }
+
     function isDisqualified(candidate, track) {
         if (candidate.isShort) return true;
         if (candidate.duration > 0 && candidate.duration < 35 && (!track.durationSec || track.durationSec > 50)) {
@@ -511,6 +571,14 @@
                 bestScore = s;
                 best = candidates[i];
             }
+        }
+
+        // When the track is the base theme and only part uploads exist, the
+        // most popular part is the real song people know. Only override a
+        // direct pick when the part is overwhelmingly more popular.
+        const popularPart = pickPopularPartSong(candidates, track);
+        if (popularPart && (!best || isPopularPartDominant(popularPart, best))) {
+            return popularPart;
         }
         return best && bestScore >= 10 ? best : null;
     }
