@@ -21,7 +21,7 @@
 
     const MAX_TRACKS = 8;
     const REQUEST_TIMEOUT_MS = 4000;
-    const CACHE_PREFIX = "open-in-youtube:v6:";
+    const CACHE_PREFIX = "open-in-youtube:v7:";
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
     const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
     const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -309,10 +309,10 @@
         }
     }
 
-    // "الجزء"/"الموسم" variants are different songs, but when the Spotify track
-    // is the base theme and only part uploads exist, the most popular part is
-    // the real song people know. This keeps a no-confidence search from falling
-    // back to a plain YouTube search or a random instalment.
+    // "الجزء"/"الموسم" variants are different songs. For a base theme, use the
+    // first song in the search list, in YouTube order. This includes instalment
+    // uploads: whatever the list shows first is the version people mean. A
+    // specific instalment track keeps the normal scoring so that part wins.
     const PART_MARKER_RE = /الجز|الموسم|موسم|season|part/i;
 
     function hasMarker(text, markers) {
@@ -342,31 +342,33 @@
         return false;
     }
 
-    function pickPopularPartSong(candidates, track) {
+    function pickFirstListSong(candidates, track) {
         const targetTitle = normalizeText(cleanTitle(track.name));
         if (PART_MARKER_RE.test(targetTitle)) return null;
 
-        let best = null;
-        for (const candidate of candidates) {
+        let first = null;
+        let firstKey = null;
+        for (let i = 0; i < candidates.length; i++) {
+            const candidate = candidates[i];
             if (candidate._titleMatched === false) continue;
             if (!(candidate.duration >= 45 && candidate.duration <= 600)) continue;
-            if (!(Number(candidate.views) > 0)) continue;
-            if (!PART_MARKER_RE.test(normalizeText(candidate.title))) continue;
-            if (!isSongUpload(candidate)) continue;
+            // A theme upload can be titled exactly like the show, with no
+            // marker ("داي الشجاع"). Treat that as a song too.
+            if (!isSongUpload(candidate) && normalizeText(candidate.title) !== targetTitle) continue;
             if (isClipUpload(candidate, targetTitle)) continue;
-            if (!best || Number(candidate.views) > Number(best.views)) best = candidate;
+            // The bare-title search is authoritative: YouTube ranks the song
+            // people mean first for it. Other queries only fill in when it has
+            // no usable result, so a tie can never pick a different instalment.
+            const bare = Number(candidate.bareRank);
+            const key = Number.isFinite(bare)
+                ? [0, bare]
+                : [1, Number.isFinite(Number(candidate.rank)) ? Number(candidate.rank) : i];
+            if (!firstKey || key[0] < firstKey[0] || (key[0] === firstKey[0] && key[1] < firstKey[1])) {
+                firstKey = key;
+                first = candidate;
+            }
         }
-        return best;
-    }
-
-    // A part upload should replace the direct pick only when it is clearly the
-    // version people mean: far more viewed (3x and at least 1M more) than the
-    // direct match. This fixes a low-view re-upload losing to the famous part
-    // while keeping a strong direct match for other series.
-    function isPopularPartDominant(part, best) {
-        const partViews = Number(part.views) || 0;
-        const bestViews = Number(best.views) || 0;
-        return partViews > 0 && partViews >= Math.max(bestViews * 3, bestViews + 1000000);
+        return first;
     }
 
     function isDisqualified(candidate, track) {
@@ -573,13 +575,10 @@
             }
         }
 
-        // When the track is the base theme and only part uploads exist, the
-        // most popular part is the real song people know. Only override a
-        // direct pick when the part is overwhelmingly more popular.
-        const popularPart = pickPopularPartSong(candidates, track);
-        if (popularPart && (!best || isPopularPartDominant(popularPart, best))) {
-            return popularPart;
-        }
+        // For a base theme, use the first song in the search list, including
+        // instalment uploads. No view counting.
+        const firstSong = pickFirstListSong(candidates, track);
+        if (firstSong) return firstSong;
         return best && bestScore >= 10 ? best : null;
     }
 
@@ -637,14 +636,30 @@
 
         const task = (async function () {
             const byId = new Map();
+            const bareQuery = queries[queries.length - 1];
             for (const query of queries) {
+                const isBare = query === bareQuery;
                 const candidates = await searchAllProviders(query);
                 for (const candidate of candidates) {
                     const prev = byId.get(candidate.videoId);
-                    if (!prev) byId.set(candidate.videoId, candidate);
-                    else if (Number.isFinite(candidate.rank) &&
+                    if (!prev) {
+                        byId.set(candidate.videoId,
+                            isBare && Number.isFinite(candidate.rank)
+                                ? Object.assign({}, candidate, { bareRank: candidate.rank })
+                                : candidate);
+                        continue;
+                    }
+                    const patch = {};
+                    if (Number.isFinite(candidate.rank) &&
                         (!Number.isFinite(prev.rank) || candidate.rank < prev.rank)) {
-                        byId.set(candidate.videoId, Object.assign({}, prev, { rank: candidate.rank }));
+                        patch.rank = candidate.rank;
+                    }
+                    if (isBare && Number.isFinite(candidate.rank) &&
+                        (!Number.isFinite(prev.bareRank) || candidate.rank < prev.bareRank)) {
+                        patch.bareRank = candidate.rank;
+                    }
+                    if (Object.keys(patch).length) {
+                        byId.set(candidate.videoId, Object.assign({}, prev, patch));
                     }
                 }
             }
