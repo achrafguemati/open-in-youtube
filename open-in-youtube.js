@@ -31,7 +31,7 @@
     const PROVIDERS = [
         { name: "piped-private-coffee", type: "piped", base: "https://api.piped.private.coffee" },
         { name: "piped-ducks-party", type: "piped", base: "https://pipedapi.ducks.party" },
-        { name: "invidious-f5", type: "invidious", base: "https://invidious.f5.si" },
+        { name: "invidious-choco", type: "invidious", base: "https://yt.chocolatemoo53.com" },
     ];
 
     const memoryCache = new Map();
