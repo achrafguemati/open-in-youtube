@@ -4,12 +4,17 @@
   "preview": "preview.png",
   "main": "open-in-youtube.js",
   "readme": "README.md",
-  "branch": "v2.8.1",
+  "branch": "v2.8.2",
   "authors": [
     {
       "name": "achrafguemati",
       "url": "https://github.com/achrafguemati"
     }
   ],
-  "tags": ["youtube", "context-menu", "search", "no-api-key"]
+  "tags": [
+    "youtube",
+    "context-menu",
+    "search",
+    "no-api-key"
+  ]
 }

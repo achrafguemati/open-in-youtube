@@ -471,6 +471,7 @@
             if (!titleMatchesTarget(candidate.title, targetTitle)) return false;
             if (isClipUpload(candidate, targetTitle)) return false;
             if (isThemeCoverUpload(candidate)) return false;
+            if (hasMismatchedEdition(candidate.title, targetTitle)) return false;
             if (extraThemeTitleWords(candidate.title, targetTitle, track.artists).length) return false;
             if (!durationNearTarget(candidate, track, 30)) return false;
             if (PART_MARKER_RE.test(targetTitle) && hasMismatchedVersion(candidate, targetTitle)) {
@@ -593,6 +594,17 @@
     // uploads: whatever the list shows first is the version people mean. A
     // specific instalment track keeps the normal scoring so that part wins.
     const PART_MARKER_RE = /الجز|الموسم|موسم|season|part/i;
+
+    // "شارة النهاية" is a different song from "شارة البداية", yet both reduce
+    // to the show name once the labels are dropped, so the closing theme used
+    // to beat the real opening.
+    const ENDING_EDITION_RE = /(?:^|\s)(?:النهايه|نهايه|نهاية|النهاية|ending|end)(?:\s|$)/i;
+
+    function hasMismatchedEdition(title, targetTitle) {
+        const cand = normalizeText(title);
+        const target = normalizeText(targetTitle);
+        return ENDING_EDITION_RE.test(cand) && !ENDING_EDITION_RE.test(target);
+    }
 
     function hasMarker(text, markers) {
         for (const marker of markers) {
@@ -1118,6 +1130,8 @@
                 return durationNearTarget(candidate, track, 25) &&
                     (titleMatchesTarget(candidate.title, targetTitle) ||
                         (isOfficialThemeArtist(candidate) && sharesThemeHeadline(candidate, targetTitle))) &&
+                    // The closing theme shares the show name but is a different song.
+                    !hasMismatchedEdition(candidate.title, targetTitle) &&
                     // A part/season label disqualifies a fan upload, but the
                     // official Spacetoon channel is still the reference for the
                     // show; it is ranked below an exact version, not dropped.
@@ -1278,6 +1292,11 @@
             if (candWords.has(sequel) && !targetWords.has(sequel)) score -= 70;
         }
         if (/الجز/.test(candTitleNorm) && !/الجز/.test(trackTitleNorm)) score -= 150;
+        // The closing theme is a different song from the opening.
+        if (hasMismatchedEdition(candidate.title, trackTitleNorm)) {
+            score -= 220;
+            titleMatched = false;
+        }
 
         for (const song of SONG_MARKERS) {
             const marker = normalizeText(song);
@@ -1324,6 +1343,7 @@
         // still belongs to the show theme ("مغامرات سوسان"). Accept it when
         // the channel is authoritative and the headline word is present.
         if (!titleMatched &&
+            !hasMismatchedEdition(candidate.title, trackTitleNorm) &&
             isThemeTrack(track) &&
             isOfficialThemeArtist(candidate) &&
             sharesThemeHeadline(candidate, trackTitleNorm)) {
