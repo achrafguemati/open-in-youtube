@@ -31,7 +31,7 @@
     const PROVIDERS = [
         { name: "piped-private-coffee", type: "piped", base: "https://api.piped.private.coffee" },
         { name: "piped-ducks-party", type: "piped", base: "https://pipedapi.ducks.party" },
-        { name: "invidious-chocolatemoo", type: "invidious", base: "https://yt.chocolatemoo53.com" },
+        { name: "invidious-f5", type: "invidious", base: "https://invidious.f5.si" },
     ];
 
     const memoryCache = new Map();
@@ -61,6 +61,8 @@
         "مقتطف", "ميدلي", "medley", "dance mix", "ريمكس", "remix", "challenge",
         "compilation", "بدون موسيقي", "بدون موسيقى", "كاريوكي", "karaoke",
         "مسرعه", "مسرعة", "بطيئه", "بطيئة",
+        // Scene/moment cuts, recaps and re-encoded audio are not the song.
+        "لحظة", "ملخص", "slowed", "reverb", "8d", "nightcore", "cover", "راب",
     ];
 
     // Words that signal a real song/theme upload.
@@ -131,6 +133,9 @@
             .replace(/ء/g, "")
             .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\s]/g, " ")
             .replace(/\s+/g, " ")
+            // Transliterations of foreign titles vary ("وان بيس" / "ون بيس").
+            // Fold the standalone token only, so normal words are untouched.
+            .replace(/(^|\s)وان(?=\s|$)/g, "$1ون")
             .trim();
     }
 
@@ -319,6 +324,9 @@
                 videoId: videoId,
                 title: String(item.title || ""),
                 uploader: String(item.uploaderName || item.author || ""),
+                channelId: parseChannelId(
+                    String((providerType === "invidious" ? item.authorId : item.uploaderUrl) || "")
+                ),
                 verified: Boolean(item.uploaderVerified || item.authorVerified),
                 duration: Number(item.duration || item.lengthSeconds || 0),
                 views: Number(item.views || item.viewCount || 0),
@@ -327,6 +335,234 @@
             });
         }
         return out;
+    }
+
+    // A channel name alone can be faked. Subscriber counts (cached) separate a
+    // real artist profile from a throwaway look-alike account.
+    const channelSubsCache = new Map();
+    const CHANNEL_SUBS_TTL = 6 * 60 * 60 * 1000;
+
+    function parseChannelId(raw) {
+        const match = /UC[\w-]{20,}/.exec(String(raw || ""));
+        return match ? match[0] : "";
+    }
+
+    function extractChannelId(candidate) {
+        return candidate.channelId ||
+            parseChannelId(candidate.uploaderUrl || candidate.authorId || "");
+    }
+
+    async function fetchJsonWithTimeout(url, timeoutMs) {
+        const controller = new AbortController();
+        const timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+        try {
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) throw new Error("HTTP " + response.status);
+            return await response.json();
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    // The official Spacetoon channel's auto-generated "Songs" playlist. Search
+    // providers routinely hide these uploads, yet they are the reference
+    // version of a Spacetoon theme ("ون بيس", "أدغال الديجيتال", "ريمي").
+    const SPACETOON_CHANNEL_ID = "UCuQKih3Ac3NABADQKQdeV6A";
+    const SPACETOON_SONGS_PLAYLIST = "PLbwI0LE0f2MGGf4-6FKuKXBCpvceLNjV8";
+    const SPACETOON_CATALOG_TTL = 24 * 60 * 60 * 1000;
+    const SPACETOON_CATALOG_KEY = "open-in-youtube:spacSongs:v2";
+    let spacetoonCatalog = null;
+    let spacetoonCatalogAt = 0;
+    let spacetoonCatalogPromise = null;
+
+    async function loadSpacetoonCatalog() {
+        if (spacetoonCatalog && Date.now() - spacetoonCatalogAt < SPACETOON_CATALOG_TTL) {
+            return spacetoonCatalog;
+        }
+        if (spacetoonCatalogPromise) return spacetoonCatalogPromise;
+        spacetoonCatalogPromise = (async function () {
+            try {
+                const cached = JSON.parse(window.localStorage.getItem(SPACETOON_CATALOG_KEY) || "null");
+                if (Array.isArray(cached && cached.items) && cached.items.length &&
+                    Date.now() - (Number(cached.at) || 0) < SPACETOON_CATALOG_TTL) {
+                    spacetoonCatalog = cached.items;
+                    spacetoonCatalogAt = Number(cached.at) || 0;
+                    return spacetoonCatalog;
+                }
+            } catch (error) {
+                // Ignore broken cache entries.
+            }
+            const reads = PROVIDERS
+                .filter(function (provider) { return provider.type === "invidious"; })
+                .map(async function (provider) {
+                    const data = await fetchJsonWithTimeout(
+                        provider.base + "/api/v1/playlists/" + SPACETOON_SONGS_PLAYLIST + "?fields=title,videos",
+                        8000
+                    );
+                    const videos = Array.isArray(data && data.videos) ? data.videos : [];
+                    const items = videos
+                        .filter(function (video) {
+                            return video && video.videoId && video.type !== "playlist";
+                        })
+                        .map(function (video, index) {
+                            return {
+                                videoId: video.videoId,
+                                title: video.title || "",
+                                uploader: video.author || "Spacetoon",
+                                channel: video.author || "Spacetoon",
+                                channelId: parseChannelId(video.authorId) || SPACETOON_CHANNEL_ID,
+                                verified: true,
+                                duration: Number(video.lengthSeconds) || 0,
+                                views: 0,
+                                rank: 200 + index,
+                                catalog: true,
+                            };
+                        });
+                    if (!items.length) throw new Error("Empty Spacetoon catalog");
+                    return items;
+                });
+            const items = await Promise.any(reads);
+            spacetoonCatalog = items;
+            spacetoonCatalogAt = Date.now();
+            try {
+                window.localStorage.setItem(
+                    SPACETOON_CATALOG_KEY,
+                    JSON.stringify({ items: items, at: spacetoonCatalogAt })
+                );
+            } catch (error) {
+                // Storage is only a speed-up.
+            }
+            return items;
+        })();
+        spacetoonCatalogPromise.finally(function () { spacetoonCatalogPromise = null; });
+        return await spacetoonCatalogPromise;
+    }
+
+    // Playlist entries carry no view count. This public counter answers in
+    // ~100 ms and lets the most watched official upload win among parts.
+    const viewCountCache = new Map();
+    const VIEW_COUNT_TTL = 6 * 60 * 60 * 1000;
+
+    async function fetchVideoViewCount(videoId) {
+        if (!videoId) return 0;
+        const cached = viewCountCache.get(videoId);
+        if (cached && Date.now() - cached.at < VIEW_COUNT_TTL) return cached.views;
+        try {
+            const data = await fetchJsonWithTimeout(
+                "https://returnyoutubedislikeapi.com/votes?videoId=" + encodeURIComponent(videoId),
+                2200
+            );
+            const views = Number(data && data.viewCount);
+            if (!Number.isFinite(views) || views < 0) throw new Error("No view count");
+            viewCountCache.set(videoId, { views: views, at: Date.now() });
+            return views;
+        } catch (error) {
+            viewCountCache.set(videoId, { views: 0, at: Date.now() - VIEW_COUNT_TTL / 2 });
+            return 0;
+        }
+    }
+
+    async function mergeThemeCatalogCandidates(byId, track) {
+        if (!isThemeTrack(track)) return;
+        const targetTitle = normalizeText(cleanTitle(track.name));
+        const targetSec = Number(track.durationSec) || 0;
+        const catalog = await loadSpacetoonCatalog().catch(function () { return []; });
+        const matches = (catalog || []).filter(function (candidate) {
+            if (!titleMatchesTarget(candidate.title, targetTitle)) return false;
+            if (isClipUpload(candidate, targetTitle)) return false;
+            if (isThemeCoverUpload(candidate)) return false;
+            if (extraThemeTitleWords(candidate.title, targetTitle, track.artists).length) return false;
+            if (!durationNearTarget(candidate, track, 30)) return false;
+            if (PART_MARKER_RE.test(targetTitle) && hasMismatchedVersion(candidate, targetTitle)) {
+                return false;
+            }
+            return true;
+        });
+        matches.sort(function (a, b) {
+            const da = targetSec ? Math.abs((a.duration || 0) - targetSec) : 0;
+            const db = targetSec ? Math.abs((b.duration || 0) - targetSec) : 0;
+            return da - db;
+        });
+        await Promise.all(matches.slice(0, 4).map(async function (candidate) {
+            const existing = byId.get(candidate.videoId);
+            if (existing && Number(existing.views) > 0) return;
+            const views = await fetchVideoViewCount(candidate.videoId);
+            if (!(views > 0)) return;
+            const entry = existing || candidate;
+            entry.views = views;
+            if (!existing) byId.set(candidate.videoId, entry);
+        }));
+        for (let i = 0; i < matches.length; i++) {
+            if (!byId.has(matches[i].videoId)) byId.set(matches[i].videoId, Object.assign({}, matches[i]));
+        }
+    }
+
+    async function fetchChannelSubs(channelId) {
+        if (!channelId) return null;
+        const cached = channelSubsCache.get(channelId);
+        if (cached && Date.now() - cached.at < CHANNEL_SUBS_TTL) return cached.value;
+        const reads = PROVIDERS.map(async function (provider) {
+            const invidious = provider.type === "invidious";
+            const data = await fetchJsonWithTimeout(
+                provider.base + (invidious ? "/api/v1/channels/" : "/channel/") + channelId,
+                2000
+            );
+            const subs = Number(invidious ? data?.subCount : data?.subscriberCount);
+            if (!(Number.isFinite(subs) && subs >= 0)) throw new Error("no subs");
+            return subs;
+        });
+        try {
+            const subs = await Promise.any(reads);
+            channelSubsCache.set(channelId, { value: subs, at: Date.now() });
+            return subs;
+        } catch (error) {
+            channelSubsCache.set(channelId, { value: null, at: Date.now() });
+            return null;
+        }
+    }
+
+    // Only artist-named channels need this, and only when YouTube has not
+    // already verified them. Cap the lookups so a search never waits on many
+    // channels.
+    async function attachChannelSubs(candidates, track) {
+        if (isThemeTrack(track)) return;
+        const ids = new Set();
+        for (const candidate of candidates) {
+            if (candidate.verified) continue;
+            if (!isArtistChannel(candidate, track)) continue;
+            const channelId = extractChannelId(candidate);
+            if (channelId) ids.add(channelId);
+            if (ids.size >= 4) break;
+        }
+        if (!ids.size) return;
+        const values = new Map();
+        const lookup = Promise.all(
+            Array.from(ids).map(async function (channelId) {
+                values.set(channelId, await fetchChannelSubs(channelId));
+            })
+        );
+        await Promise.race([
+            lookup,
+            new Promise(function (resolve) { setTimeout(resolve, 1200); }),
+        ]);
+        for (const candidate of candidates) {
+            const channelId = extractChannelId(candidate);
+            if (channelId && values.has(channelId)) {
+                candidate.channelSubs = values.get(channelId);
+            }
+        }
+    }
+
+    // Topic channels are generated by YouTube and verified channels are
+    // confirmed by it. Any other channel claiming the artist's name needs a
+    // real audience; a handful of subscribers is a look-alike and loses to the
+    // most-viewed song.
+    function channelLooksReal(candidate) {
+        const channel = normalizeText(candidate.channel || candidate.uploader || "");
+        if (/(?:^|\s)topic$/.test(channel)) return true;
+        if (candidate.verified) return true;
+        const subs = Number(candidate.channelSubs);
+        return Number.isFinite(subs) && subs >= 1000;
     }
 
     async function fetchFromProvider(provider, query) {
@@ -383,6 +619,19 @@
             }
         }
         return false;
+    }
+
+    // A theme upload counts as the song itself when it is marked as a song
+    // (شارة/أغنية/opening…), comes from an official Spacetoon/Tarek channel, or
+    // carries theme wording in its title. Scene clips, recaps and interviews are
+    // not songs even when they name the show.
+    function isThemeSongUpload(candidate) {
+        return (
+            isSongUpload(candidate) ||
+            hasThemeContext(candidate.title) ||
+            isSpacetoonChannel(candidate) ||
+            isTarekChannel(candidate)
+        );
     }
 
     function isThemeTrack(track) {
@@ -513,6 +762,164 @@
         });
     }
 
+    // The official Spacetoon upload is the reference audio for a Spacetoon
+    // song; fan channels ("Spacetoon Legend", "أغاني سبيس تون", singer
+    // channels) are not interchangeable with it.
+    const SPACETOON_CHANNELS = new Set(
+        ["spacetoon", "سبيستون", "spacetoon tv", "spacetoon channel", "قناه سبيستون"]
+            .map(normalizeText)
+    );
+
+    function isSpacetoonChannel(candidate) {
+        const channel = normalizeText(candidate.channel || candidate.uploader || "");
+        if (!channel) return false;
+        if (SPACETOON_CHANNELS.has(channel)) return true;
+        // Dual-named channels such as "Spacetoon - سبيستون".
+        const parts = channel.split(/[-|]/).map(function (part) { return part.trim(); })
+            .filter(Boolean);
+        return parts.length === 2 && parts.every(function (part) {
+            return SPACETOON_CHANNELS.has(part);
+        });
+    }
+
+    // Tarek Tourgane performs most (not all) of the Spacetoon themes and owns
+    // the artist channels for them. Used only to recognise official uploads..
+    function isTarekChannel(candidate) {
+        const channel = normalizeText(candidate.channel || candidate.uploader || "");
+        return Boolean(channel) && /tarek tourgane|طارق العربي طرقان/.test(channel);
+    }
+
+    // A sequel/instalment upload ("Part 3", "Season 2", "new") is a different
+    // song from the base theme even when the show name matches.
+    function hasMismatchedVersion(candidate, targetTitle) {
+        const cand = normalizeText(candidate.title);
+        const target = normalizeText(targetTitle);
+        if (/الجز/.test(cand) && !/الجز/.test(target)) return true;
+        const stems = function (text) {
+            return new Set(
+                normalizeText(text)
+                    .split(" ")
+                    .filter(Boolean)
+                    .map(stemWord)
+            );
+        };
+        const candStems = stems(candidate.title);
+        const targetStems = stems(targetTitle);
+        return SEQUEL_MARKERS.some(function (marker) {
+            const stem = stemWord(normalizeText(marker));
+            return stem && candStems.has(stem) && !targetStems.has(stem);
+        });
+    }
+
+    // Show names often lead with a generic word ("مغامرات سوسان",
+    // "حكايات فرحان"). Those words alone cannot identify the song, so drop
+    // them before comparing; every remaining word must appear in the title.
+    const THEME_TITLE_PREFIXES = new Set([
+        "مغامرات",
+        "ابطال",
+        "حكايات",
+        "عالم",
+        "رحله",
+        "جزيره",
+        "مدينه",
+    ]);
+
+    function sharesThemeHeadline(candidate, targetTitle) {
+        const targetWords = normalizeText(targetTitle).split(" ").filter(Boolean);
+        const core = targetWords.filter(function (word) {
+            return word.length >= 3 && !THEME_TITLE_PREFIXES.has(word);
+        });
+        if (!core.length) return false;
+        const candWords = new Set(
+            normalizeText(candidate.title).split(" ").filter(Boolean).map(stemWord)
+        );
+        return core.every(function (word) {
+            return candWords.has(stemWord(word));
+        });
+    }
+
+    function isOfficialThemeArtist(candidate) {
+        return isSpacetoonChannel(candidate) || isTarekChannel(candidate);
+    }
+
+    // A concert taping ("كوميك كون دبي", "حفلة ...") is not the studio theme,
+    // and a short cut is not the full song. Everything else competes by views.
+    const THEME_EVENT_MARKERS = [
+        "كوميك كون",
+        "comic con",
+        "حفله",
+        "حفلة",
+        "مهرجان",
+        "festival",
+        "concert",
+        "live at",
+        "live from",
+    ];
+
+    function isThemeEventUpload(candidate, targetTitle) {
+        const title = normalizeText(candidate.title);
+        const target = normalizeText(targetTitle);
+        return THEME_EVENT_MARKERS.some(function (marker) {
+            const norm = normalizeText(marker);
+            return norm && title.includes(norm) && !target.includes(norm);
+        });
+    }
+
+    // Among the official uploads of a theme, take the one with the most views
+    // that is a full studio-length upload; a near-length version breaks ties.
+    function pickThemeUpload(list, targetTitle, track) {
+        const target = track.durationSec ? Math.round(track.durationSec) : 0;
+        let best = null;
+        let bestKey = null;
+        for (const candidate of list || []) {
+            const offSong =
+                isThemeEventUpload(candidate, targetTitle) ||
+                (target > 0 && candidate.duration > 0 && candidate.duration < target * 0.8);
+            const versionExtra =
+                PART_MARKER_RE.test(normalizeText(targetTitle)) &&
+                hasMismatchedVersion(candidate, targetTitle)
+                    ? 1
+                    : 0;
+            const delta = target > 0 && candidate.duration > 0
+                ? Math.abs(candidate.duration - target)
+                : 999;
+            // Only an explicit part/season in the Spotify name makes the version
+            // decisive. Otherwise views choose among official uploads.
+            const key = [offSong ? 1 : 0, versionExtra, -(Number(candidate.views) || 0), delta];
+            if (!bestKey ||
+                key[0] < bestKey[0] ||
+                (key[0] === bestKey[0] &&
+                    (key[1] < bestKey[1] ||
+                        (key[1] === bestKey[1] &&
+                            (key[2] < bestKey[2] ||
+                                (key[2] === bestKey[2] && key[3] < bestKey[3])))))) {
+                best = candidate;
+                bestKey = key;
+            }
+        }
+        return best;
+    }
+
+    // Among equally valid uploads, the one with the most views is the version
+    // people actually listen to (and the one YouTube itself ranks highest).
+    function pickMostViewed(list) {
+        let best = null;
+        for (const candidate of list || []) {
+            if (!best) {
+                best = candidate;
+                continue;
+            }
+            const views = Number(candidate.views) || 0;
+            const bestViews = Number(best.views) || 0;
+            const score = Number(candidate.score) || 0;
+            const bestScore = Number(best.score) || 0;
+            if (views > bestViews || (views === bestViews && score > bestScore)) {
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
     function durationNearTarget(candidate, track, slackSec) {
         const target = Number(track.durationSec) || 0;
         if (!(target > 0) || !(candidate.duration > 0)) return true;
@@ -554,43 +961,18 @@
             /حفلة|حفله|لايف|مسرح/.test(raw);
     }
 
-    // Normal songs are chosen by popularity: people want the upload others
-    // actually listen to, not a barely-viewed clone. An artist/Topic channel
-    // only gets a small edge when two uploads are similarly popular.
+    // Normal songs: the artist's own channel/Topic upload wins when it exists
+    // ("first artist"); otherwise take the most-viewed valid match from the
+    // search list. A barely-viewed clone must not beat the popular upload.
     function pickAuthoritativeSong(entries, track) {
-        let best = null;
-        let bestPopularity = -Infinity;
-        let bestAuthority = -1;
-        let bestScore = -Infinity;
-        let bestKey = null;
-        for (const entry of entries) {
-            const candidate = entry.candidate;
-            const authority = candidateAuthority(candidate, track);
-            const views = Math.max(0, Number(candidate.views) || 0);
-            const popularity =
-                (views > 0 ? Math.log10(views + 1) : 0) + authority * 0.03;
-            const score = Number.isFinite(Number(candidate.score))
-                ? Number(candidate.score)
-                : 0;
-            const better =
-                popularity > bestPopularity ||
-                (popularity === bestPopularity &&
-                    (authority > bestAuthority ||
-                        (authority === bestAuthority &&
-                            (score > bestScore ||
-                                (score === bestScore &&
-                                    (!bestKey ||
-                                        entry.key[0] < bestKey[0] ||
-                                        (entry.key[0] === bestKey[0] && entry.key[1] < bestKey[1])))))));
-            if (!best || better) {
-                best = candidate;
-                bestPopularity = popularity;
-                bestAuthority = authority;
-                bestScore = score;
-                bestKey = entry.key;
-            }
-        }
-        return best;
+        const list = (entries || []).map(function (entry) { return entry.candidate; });
+        const targetTitle = normalizeText(cleanTitle(track.name));
+        const owned = list.filter(function (candidate) {
+            return candidateAuthority(candidate, track) > 0 &&
+                channelLooksReal(candidate) &&
+                titleMatchesTarget(candidate.title, targetTitle);
+        });
+        return pickMostViewed(owned.length ? owned : list);
     }
 
     function pickFirstListSong(candidates, track, preferArtist) {
@@ -604,6 +986,7 @@
         let firstCleanKey = null;
         const cleans = [];
         const normals = [];
+        const passed = [];
         // Providers each number their own list from zero, so two real uploads
         // can share the same rank. Break that tie by views (then score)
         // instead of letting provider merge order decide.
@@ -643,13 +1026,18 @@
             if (preferArtist) {
                 if (!artistMatched) continue;
             } else if (!isSongUpload(candidate) && !titleMatchesTarget(titleNorm, targetTitle)) {
-                continue;
+                const officialAlias =
+                    isThemeTrack(track) &&
+                    isOfficialThemeArtist(candidate) &&
+                    sharesThemeHeadline(candidate, targetTitle);
+                if (!officialAlias) continue;
             }
             if (preferArtist && !targetAsksForLive(track.name) && isLiveVersionTitle(candidate.title)) {
                 continue;
             }
             if (isClipUpload(candidate, targetTitle)) continue;
             if (isWrongVersionTitle(candidate.title, targetTitle)) continue;
+            passed.push(candidate);
             // A normal song is found through "artist + title", so that list is
             // authoritative. A Spacetoon theme is found through the bare show
             // name, but only near the top: deeper results are unrelated.
@@ -722,6 +1110,27 @@
                 if (official) selected = official.candidate;
             }
         }
+        // Spacetoon songs live on the Spacetoon channel, and most of their
+        // themes are performed by Tarek Tourgane. Preference order: official
+        // Spacetoon channel, then his artist channels, then best match.
+        if (!preferArtist && passed.length) {
+            const onSong = passed.filter(function (candidate) {
+                return durationNearTarget(candidate, track, 25) &&
+                    (titleMatchesTarget(candidate.title, targetTitle) ||
+                        (isOfficialThemeArtist(candidate) && sharesThemeHeadline(candidate, targetTitle))) &&
+                    // A part/season label disqualifies a fan upload, but the
+                    // official Spacetoon channel is still the reference for the
+                    // show; it is ranked below an exact version, not dropped.
+                    (!hasMismatchedVersion(candidate, targetTitle) || isSpacetoonChannel(candidate));
+            });
+            // Official Spacetoon channel first, then the most-watched valid
+            // song. A scene/recap upload that merely names the show must never
+            // win.
+            const songish = onSong.filter(isThemeSongUpload);
+            const pool = songish.length ? songish : onSong;
+            const spacPick = pickThemeUpload(pool.filter(isSpacetoonChannel), targetTitle, track);
+            selected = spacPick || pickMostViewed(pool) || selected;
+        }
         return selected;
     }
 
@@ -746,7 +1155,7 @@
         const trackTitleNorm = normalizeText(trackTitleClean);
         const rawTitleLower = String(track.name || "").toLowerCase();
         const titleLower = candidate.title.toLowerCase();
-        const uploaderLower = candidate.uploader.toLowerCase();
+        const uploaderLower = String(candidate.uploader || candidate.channel || "").toLowerCase();
 
         let score = Math.max(0, 20 - rankIdx) * 1.4;
 
@@ -911,6 +1320,17 @@
             else if (diff > 120) score -= 60;
         }
 
+        // An official Spacetoon/Tarek upload named just with the song ("سوسان")
+        // still belongs to the show theme ("مغامرات سوسان"). Accept it when
+        // the channel is authoritative and the headline word is present.
+        if (!titleMatched &&
+            isThemeTrack(track) &&
+            isOfficialThemeArtist(candidate) &&
+            sharesThemeHeadline(candidate, trackTitleNorm)) {
+            titleMatched = true;
+            score += 40;
+        }
+
         // Remember whether the title actually names this song. The list picker
         // uses it so a different song by the same artist cannot slip through.
         candidate._titleMatched = titleMatched;
@@ -941,6 +1361,18 @@
         // instalment uploads. No view counting.
         const firstSong = pickFirstListSong(candidates, track, !isThemeTrack(track));
         if (firstSong) return firstSong;
+        // A part-specific theme is not handled by pickFirstListSong; the most
+        // watched official channel upload is still the reference version.
+        if (isThemeTrack(track)) {
+            let official = null;
+            for (const candidate of candidates) {
+                if (!candidate.catalog) continue;
+                if (!official || (Number(candidate.views) || 0) > (Number(official.views) || 0)) {
+                    official = candidate;
+                }
+            }
+            if (official) return official;
+        }
         return best && bestScore >= 10 ? best : null;
     }
 
@@ -967,20 +1399,41 @@
         }
     }
 
-    async function searchAllProviders(query) {
-        const results = await Promise.all(PROVIDERS.map(function (provider) {
+    // Providers are searched in tiers, fastest first. The Piped mirrors answer
+    // in ~0.4 s while the Invidious fallbacks sit on distant hosts that are
+    // often rate-limited, so they are only asked when the fast tier returned
+    // nothing at all. A failing host rests: a fast mirror only briefly, a
+    // timed-out host for longer.
+    const PROVIDER_REST_MS = 5 * 60 * 1000;
+    const PROVIDER_REST_SHORT_MS = 60 * 1000;
+    const providerRest = new Map();
+
+    async function searchTier(providers, query) {
+        const active = providers.filter(function (provider) {
+            return (providerRest.get(provider.name) || 0) <= Date.now();
+        });
+        if (!active.length) return [];
+        const results = await Promise.all(active.map(function (provider) {
             return fetchFromProvider(provider, query);
         }));
         const merged = [];
         const seen = new Set();
-        for (const result of results) {
-            if (!result || result.status !== "ok") continue;
+        results.forEach(function (result, index) {
+            if (!result || result.status !== "ok") {
+                if (!result || result.status === "error") {
+                    const provider = active[index];
+                    const rest = provider.type === "piped" ? PROVIDER_REST_SHORT_MS : PROVIDER_REST_MS;
+                    providerRest.set(provider.name, Date.now() + rest);
+                }
+                return;
+            }
+            providerRest.delete(active[index].name);
             for (const candidate of result.candidates) {
                 if (seen.has(candidate.videoId)) continue;
                 seen.add(candidate.videoId);
                 merged.push(candidate);
             }
-        }
+        });
         return merged;
     }
 
@@ -999,9 +1452,7 @@
         const task = (async function () {
             const byId = new Map();
             const bareQueries = new Set(bareTitleQueries(track));
-            for (const query of queries) {
-                const isBare = bareQueries.has(query);
-                const candidates = await searchAllProviders(query);
+            const mergeCandidates = function (candidates, isBare) {
                 for (const candidate of candidates) {
                     const prev = byId.get(candidate.videoId);
                     if (!prev) {
@@ -1022,8 +1473,29 @@
                         }
                     }
                 }
+            };
+            const collect = async function (providers) {
+                for (const query of queries) {
+                    const isBare = bareQueries.has(query);
+                    mergeCandidates(await searchTier(providers, query), isBare);
+                }
+            };
+            // Piped answers first. Invidious is only asked when Piped answered
+            // nothing at all: its hosts come and go, so consulting it while
+            // Piped already answered would make the same track resolve
+            // differently from one run to the next (Play Unavailable and
+            // Download Song follow the same rule, so all three agree).
+            const pipedProviders = PROVIDERS.filter(function (provider) { return provider.type === "piped"; });
+            const pipedActive = pipedProviders.some(function (provider) {
+                return (providerRest.get(provider.name) || 0) <= Date.now();
+            });
+            await collect(pipedProviders);
+            if (pipedActive && byId.size === 0) {
+                await collect(PROVIDERS.filter(function (provider) { return provider.type === "invidious"; }));
             }
+            await mergeThemeCatalogCandidates(byId, track);
             const list = Array.from(byId.values());
+            await attachChannelSubs(list, track);
             const eligible = isThemeTrack(track)
                 ? list.filter(function (candidate) { return !isThemeCoverUpload(candidate); })
                 : list;
