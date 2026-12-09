@@ -566,10 +566,11 @@
         return Number.isFinite(subs) && subs >= 1000;
     }
 
-    async function fetchFromProvider(provider, query) {
+    async function fetchFromProvider(provider, query, filter) {
+        const requestedFilter = filter || "videos";
         const url = provider.type === "invidious"
             ? provider.base + "/api/v1/search?q=" + encodeURIComponent(query) + "&type=video"
-            : provider.base + "/search?q=" + encodeURIComponent(query) + "&filter=videos";
+            : provider.base + "/search?q=" + encodeURIComponent(query) + "&filter=" + requestedFilter;
 
         const controller = new AbortController();
         const timer = setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS);
@@ -634,15 +635,16 @@
     }
 
     // A theme upload counts as the song itself when it is marked as a song
-    // (شارة/أغنية/opening…), comes from an official Spacetoon/Tarek channel, or
-    // carries theme wording in its title. Scene clips, recaps and interviews are
-    // not songs even when they name the show.
-    function isThemeSongUpload(candidate) {
+    // (شارة/أغنية/opening…), comes from an official Spacetoon/Tarek channel,
+    // carries theme wording in its title, or is titled exactly like the theme.
+    // Scene clips, recaps and interviews are not songs even when they name the show.
+    function isThemeSongUpload(candidate, targetTitle) {
         return (
             isSongUpload(candidate) ||
             hasThemeContext(candidate.title) ||
             isSpacetoonChannel(candidate) ||
-            isTarekChannel(candidate)
+            isTarekChannel(candidate) ||
+            (targetTitle && normalizeText(candidate.title) === targetTitle)
         );
     }
 
@@ -725,7 +727,7 @@
         "slowed", "reverb", "nightcore", "sped up", "speed up", "8d",
         "bass boosted", "karaoke", "instrumental", "cover", "remix",
         "bootleg", "mashup", "medley", "ringtone", "reaction", "tutorial",
-        "piano", "guitar", "violin",
+        "piano", "guitar", "violin", "remake",
     ];
 
     function isWrongVersionTitle(title, targetTitle) {
@@ -912,6 +914,33 @@
         return best;
     }
 
+    // Music-catalog uploads mirror YouTube's song badge. Keep only candidates
+    // that look like the actual song, then prefer the official Spacetoon channel
+    // and otherwise the most viewed upload. Duration only breaks a view tie.
+    function pickMusicSong(list, targetTitle, track) {
+        const target = Number(track.durationSec) || 0;
+        let best = null;
+        let bestKey = null;
+        for (const candidate of list || []) {
+            if (candidate._titleMatched === false) continue;
+            if ((Number(candidate.score) || 0) <= 0) continue;
+            const official = isSpacetoonChannel(candidate) ? 1 : 0;
+            const delta = target > 0 && candidate.duration > 0
+                ? Math.abs(candidate.duration - target)
+                : 999;
+            const key = [-official, -(Number(candidate.views) || 0), delta];
+            const better = !bestKey ||
+                key[0] < bestKey[0] ||
+                (key[0] === bestKey[0] &&
+                    (key[1] < bestKey[1] || (key[1] === bestKey[1] && key[2] < bestKey[2])));
+            if (better) {
+                best = candidate;
+                bestKey = key;
+            }
+        }
+        return best;
+    }
+
     // Among equally valid uploads, the one with the most views is the version
     // people actually listen to (and the one YouTube itself ranks highest).
     function pickMostViewed(list) {
@@ -984,7 +1013,13 @@
                 channelLooksReal(candidate) &&
                 titleMatchesTarget(candidate.title, targetTitle);
         });
-        return pickMostViewed(owned.length ? owned : list);
+        const pool = owned.length ? owned : list;
+        // Among equally valid artist uploads, the one YouTube lists as music (♪)
+        // is the real song rather than a fan reupload.
+        const music = pool.filter(function (candidate) {
+            return candidate.music && titleMatchesTarget(candidate.title, targetTitle);
+        });
+        return pickMostViewed(music.length ? music : pool);
     }
 
     function pickFirstListSong(candidates, track, preferArtist) {
@@ -1140,10 +1175,15 @@
             // Official Spacetoon channel first, then the most-watched valid
             // song. A scene/recap upload that merely names the show must never
             // win.
-            const songish = onSong.filter(isThemeSongUpload);
+            const songish = onSong.filter(function (candidate) {
+                return isThemeSongUpload(candidate, targetTitle);
+            });
             const pool = songish.length ? songish : onSong;
             const spacPick = pickThemeUpload(pool.filter(isSpacetoonChannel), targetTitle, track);
-            selected = spacPick || pickMostViewed(pool) || selected;
+            // Music-badged uploads can carry bare titles, so look at the full
+            // song pool rather than only the theme-word subset.
+            const musicPool = onSong.filter(function (candidate) { return candidate.music; });
+            selected = spacPick || pickMusicSong(musicPool, targetTitle, track) || pickMostViewed(pool) || selected;
         }
         return selected;
     }
@@ -1227,6 +1267,7 @@
         if (uploaderMatchesArtist && candidate.verified) score += 26;
         else if (uploaderMatchesArtist) score += 18;
         else if (candidate.verified) score += 10;
+        if (candidate.music) score += 12;
 
         if (isVevo) score += 12;
         if (isTopic) score -= 10;
@@ -1428,13 +1469,13 @@
     const PROVIDER_REST_SHORT_MS = 60 * 1000;
     const providerRest = new Map();
 
-    async function searchTier(providers, query) {
+    async function searchTier(providers, query, filter) {
         const active = providers.filter(function (provider) {
             return (providerRest.get(provider.name) || 0) <= Date.now();
         });
         if (!active.length) return [];
         const results = await Promise.all(active.map(function (provider) {
-            return fetchFromProvider(provider, query);
+            return fetchFromProvider(provider, query, filter);
         }));
         const merged = [];
         const seen = new Set();
@@ -1512,6 +1553,37 @@
             await collect(pipedProviders);
             if (pipedActive && byId.size === 0) {
                 await collect(PROVIDERS.filter(function (provider) { return provider.type === "invidious"; }));
+            }
+            // Music catalog searches mirror YouTube's song badge. They use the
+            // same Piped mirrors with their own rest keys so a music failure
+            // cannot disable normal search.
+            const mergeMusic = function (candidates) {
+                for (const candidate of candidates) {
+                    const prev = byId.get(candidate.videoId);
+                    if (!prev) {
+                        byId.set(candidate.videoId, Object.assign({}, candidate, { musicRank: candidate.rank }));
+                        continue;
+                    }
+                    prev.music = true;
+                    if (!Number.isFinite(prev.musicRank) || candidate.rank < prev.musicRank) {
+                        prev.musicRank = candidate.rank;
+                    }
+                }
+            };
+            if (pipedActive) {
+                const musicProviders = pipedProviders.map(function (provider) {
+                    return { name: provider.name + ":music", base: provider.base, type: provider.type };
+                });
+                const musicJobs = [];
+                for (const query of queries) {
+                    for (const filter of ["music_videos", "music_songs"]) {
+                        musicJobs.push(searchTier(musicProviders, query, filter));
+                    }
+                }
+                const settled = await Promise.allSettled(musicJobs);
+                settled.forEach(function (result) {
+                    if (result.status === "fulfilled") mergeMusic(result.value);
+                });
             }
             await mergeThemeCatalogCandidates(byId, track);
             const list = Array.from(byId.values());
